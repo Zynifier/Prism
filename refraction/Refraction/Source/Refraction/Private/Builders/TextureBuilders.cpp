@@ -21,6 +21,30 @@ namespace
 		return TSF_BGRA8;
 	}
 
+	/** Waits for any derived-data build still reading the old source, so it is never replaced under it. */
+	void QuiesceTexture(UTexture* Texture)
+	{
+		Texture->BlockOnAnyAsyncBuild();
+		Texture->ReleaseResource();
+	}
+
+	/**
+	 * A texture whose source could not be rebuilt still has to hold pixels: the editor's
+	 * background texture build asserts on a source with no slices. It gets a small grey
+	 * placeholder and a warning instead.
+	 */
+	void EnsurePlaceholder(FBuildContext& Ctx, UTexture* Texture)
+	{
+		if (Texture->Source.IsValid()) return;
+		int32 Slices = 1;
+		if (Texture->IsA<UTextureCube>()) Slices = 6;
+		TArray<uint8> Grey;
+		Grey.Init(128, 4 * 4 * 4 * Slices);
+		QuiesceTexture(Texture);
+		Texture->Source.Init(4, 4, Slices, 1, TSF_BGRA8, Grey.GetData());
+		Ctx.Warn(TEXT("texture pixels could not be imported; a grey placeholder was used"));
+	}
+
 	class FTextureBuilder : public FRefractionBuilder
 	{
 	public:
@@ -29,10 +53,13 @@ namespace
 		virtual bool Build(FBuildContext& Ctx) override
 		{
 			UTexture* Texture = Cast<UTexture>(Ctx.Object());
-			if (!Texture) return false;
+			if (!Texture)
+			{
+				Ctx.Warn(TEXT("not a texture in this engine"));
+				return false;
+			}
 			// Render targets and media textures have no cooked pixels; their properties are enough.
-			const bool bHasSource = Texture->IsA<UTexture2D>() || Texture->IsA<UTextureCube>() || Texture->IsA<UTexture2DArray>() || Texture->IsA<UVolumeTexture>();
-			if (!bHasSource) return true;
+			if (!HasSource(Texture)) return true;
 
 			if (Ctx.Settings().Flag(TEXT("textures"), TEXT("skip_existing"), false) && Texture->Source.IsValid())
 			{
@@ -40,7 +67,11 @@ namespace
 			}
 
 			const FPrismFrame* Frame = Ctx.Payload(TEXT("texture"));
-			if (!Frame) return false;
+			if (!Frame)
+			{
+				Ctx.Warn(TEXT("Prism sent no pixels for this texture"));
+				return false;
+			}
 			const FRJ H = Frame->Head();
 			const int32 Width = (int32)H.GetInt(TEXT("width"));
 			const int32 Height = (int32)H.GetInt(TEXT("height"));
@@ -63,14 +94,31 @@ namespace
 				Ctx.Warn(TEXT("cube map has fewer than six faces"));
 				return false;
 			}
+			QuiesceTexture(Texture);
 			Texture->Source.Init(Width, Height, NumSlices, 1, Format, Pixels.GetData());
 
 			// Cooked mips were generated from this source; let the editor generate them again.
 			if (Texture->MipGenSettings == TMGS_LeaveExistingMips) Texture->MipGenSettings = TMGS_FromTextureGroup;
 			if (!Ctx.Settings().Flag(TEXT("textures"), TEXT("keep_virtual_texturing"), true)) Texture->VirtualTextureStreaming = false;
 			Texture->DeferCompression = Ctx.Settings().Flag(TEXT("textures"), TEXT("defer_compression"), true);
-			Texture->UpdateResource();
 			return true;
+		}
+
+		/** Rebuilds the texture only once it is known to have a source. */
+		virtual void Finish(FBuildContext& Ctx) override
+		{
+			UTexture* Texture = Cast<UTexture>(Ctx.Object());
+			if (!Texture || Ctx.Slot().OuterIndex != INDEX_NONE) return;
+			if (HasSource(Texture)) EnsurePlaceholder(Ctx, Texture);
+			Texture->PostEditChange();
+		}
+
+		virtual bool HandlesPostEdit() const override { return true; }
+
+	private:
+		static bool HasSource(const UTexture* Texture)
+		{
+			return Texture->IsA<UTexture2D>() || Texture->IsA<UTextureCube>() || Texture->IsA<UTexture2DArray>() || Texture->IsA<UVolumeTexture>();
 		}
 	};
 }
