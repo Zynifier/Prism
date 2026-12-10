@@ -28,7 +28,6 @@ bool FRefractionSettings::Load(FString& OutError)
 	const FRJ Generic = Section(TEXT("generic"));
 	bSaveOnImport = Generic.GetBool(TEXT("save_assets_on_import"), true);
 	bImportReferences = Generic.GetBool(TEXT("import_references"), true);
-	ReferenceDepth = (int32)Generic.GetInt(TEXT("reference_depth"), 16);
 	bOverwriteExisting = Generic.GetBool(TEXT("overwrite_existing"), false);
 	bRedirectEngineContent = Generic.GetBool(TEXT("redirect_engine_content"), false);
 	EngineContentFolder = Generic.GetString(TEXT("engine_content_folder"), TEXT("/Game/Engine"));

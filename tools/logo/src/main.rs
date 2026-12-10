@@ -9,7 +9,7 @@
 //!   prism-mark-dark.svg / -light.svg     mark only, transparent background
 //!   png/<variant>-<size>.png             rasterized tiles and marks
 //!   prism.ico                            Windows icon (dark tile)
-//!   prism.iconset/                       macOS iconset (dark tile), for iconutil
+//!   prism.iconset/                       macOS iconset (dark tile on Apple's icon grid), for iconutil
 //!
 //! Run with: cargo run --release --manifest-path tools/logo/Cargo.toml
 
@@ -84,6 +84,27 @@ fn svg(v: &Variant, tile: bool) -> String {
     )
 }
 
+/// macOS app icon: the tile on Apple's icon grid. The body is 824 of 1024 px,
+/// centred with a transparent margin and a soft shadow, so it matches the size
+/// of other apps in the Dock and Finder.
+fn macos_svg(v: &Variant) -> String {
+    const SCALE: f32 = 824.0 / 1024.0;
+    let offset = 512.0 * (1.0 - SCALE) / 2.0;
+    format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">"#,
+            r#"<defs><filter id="s" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="5"/></filter></defs>"#,
+            r#"<g transform="translate({o} {o}) scale({k})">"#,
+            r##"<rect y="6" width="512" height="512" rx="116" fill="#000" opacity="0.28" filter="url(#s)"/>"##,
+            r#"<rect width="512" height="512" rx="116" fill="{bg}"/><g transform="translate(0 6)">{mark}</g></g></svg>"#
+        ),
+        o = offset,
+        k = SCALE,
+        bg = v.bg,
+        mark = mark(v)
+    )
+}
+
 fn render(svg: &str, size: u32) -> Vec<u8> {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).expect("valid svg");
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
@@ -139,8 +160,10 @@ fn main() {
     write(&root.join("prism.ico"), &ico(&entries));
 
     // macOS iconset; build.sh turns it into AppIcon.icns with iconutil.
+    let mac = macos_svg(&DARK);
+    write(&root.join("prism-macos.svg"), mac.as_bytes());
     for (base, name) in [(16, "16x16"), (32, "32x32"), (128, "128x128"), (256, "256x256"), (512, "512x512")] {
-        write(&root.join(format!("prism.iconset/icon_{name}.png")), &render(&dark, base));
-        write(&root.join(format!("prism.iconset/icon_{name}@2x.png")), &render(&dark, base * 2));
+        write(&root.join(format!("prism.iconset/icon_{name}.png")), &render(&mac, base));
+        write(&root.join(format!("prism.iconset/icon_{name}@2x.png")), &render(&mac, base * 2));
     }
 }

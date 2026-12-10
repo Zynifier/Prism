@@ -346,10 +346,7 @@ impl PrismApp {
                     let g = &mut a.generic;
                     widgets::bool_row(ui, &pal, "Save assets on import", "Save every imported package in the editor right away.", &mut g.save_assets_on_import);
                     widgets::bool_row(ui, &pal, "Keep packages dirty", "Leave imported assets unsaved so you can review them first.", &mut g.keep_packages_dirty);
-                    widgets::bool_row(ui, &pal, "Import references", "Also import the packages the selected assets reference.", &mut g.import_references);
-                    form_row(ui, &pal, "Reference depth", "How many levels of references to follow (1 = direct references).", |ui| {
-                        ui.add_enabled(g.import_references, egui::DragValue::new(&mut g.reference_depth).range(1..=128));
-                    });
+                    widgets::bool_row(ui, &pal, "Import references", "Also import every package the selected assets reference, all the way down.", &mut g.import_references);
                     widgets::bool_row(ui, &pal, "Overwrite existing", "Re-import assets that already exist in the project.", &mut g.overwrite_existing);
                     widgets::bool_row(ui, &pal, "Redirect engine content", "Import the game's /Engine assets into a project folder instead of using the project's own.", &mut g.redirect_engine_content);
                     form_row(ui, &pal, "Engine content folder", "Where redirected engine content goes.", |ui| {

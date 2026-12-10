@@ -348,7 +348,7 @@ UObject* FImportSession::ResolveReference(FRJ Ref, FPackageImport* Current, UCla
 				else if (!ReportedMissing.Contains(Target))
 				{
 					ReportedMissing.Add(Target);
-					Warn(FString::Printf(TEXT("Missing reference %s (%s): not in the project or this import; raise the reference depth to include it"), *Target, *ObjectName));
+					Warn(FString::Printf(TEXT("Missing reference %s (%s): not in the project or this import; turn on Import references in Prism to include it"), *Target, *ObjectName));
 				}
 			}
 		}
@@ -692,29 +692,28 @@ void FImportSession::SaveAll()
 
 void FImportSession::AddReferencedObjects(FReferenceCollector& Collector)
 {
+	// The collector takes TObjectPtr; references are reported through one and written back.
+	auto Keep = [&Collector](auto*& Raw)
+	{
+		if (!Raw) return;
+		TObjectPtr<std::remove_pointer_t<std::remove_reference_t<decltype(Raw)>>> Ptr(Raw);
+		Collector.AddReferencedObject(Ptr);
+		Raw = Ptr.Get();
+	};
 	for (TUniquePtr<FPackageImport>& Pkg : Packages)
 	{
-		if (Pkg->Package) Collector.AddReferencedObject(Pkg->Package);
+		Keep(Pkg->Package);
 		for (FExportSlot& Slot : Pkg->Slots)
 		{
-			if (Slot.Object) Collector.AddReferencedObject(Slot.Object);
-			if (Slot.Class) Collector.AddReferencedObject(Slot.Class);
+			Keep(Slot.Object);
+			Keep(Slot.Class);
 		}
 	}
-	Collector.AddReferencedObjects(TouchedPackages);
-	Collector.AddReferencedObjects(PendingStaticMeshes);
-	for (TPair<FString, UClass*>& Pair : ClassCache)
-	{
-		if (Pair.Value) Collector.AddReferencedObject(Pair.Value);
-	}
-	for (TPair<FString, UScriptStruct*>& Pair : NativeStructs)
-	{
-		if (Pair.Value) Collector.AddReferencedObject(Pair.Value);
-	}
-	for (TPair<FString, UEnum*>& Pair : NativeEnums)
-	{
-		if (Pair.Value) Collector.AddReferencedObject(Pair.Value);
-	}
+	for (UPackage*& Package : TouchedPackages) Keep(Package);
+	for (UObject*& Mesh : PendingStaticMeshes) Keep(Mesh);
+	for (TPair<FString, UClass*>& Pair : ClassCache) Keep(Pair.Value);
+	for (TPair<FString, UScriptStruct*>& Pair : NativeStructs) Keep(Pair.Value);
+	for (TPair<FString, UEnum*>& Pair : NativeEnums) Keep(Pair.Value);
 }
 
 UScriptStruct* FImportSession::NativeStruct(const FString& Name)

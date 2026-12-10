@@ -251,7 +251,7 @@ impl PrismApp {
         if let Some(server) = &self.server {
             if let Some(client) = server.client() {
                 let g = &self.cfg.assets.generic;
-                let depth = if g.import_references { g.reference_depth.max(1) } else { 0 };
+                let depth = if g.import_references { crate::config::ALL_REFERENCES } else { 0 };
                 let job = server.queue_import(&name, &game.name, paths, depth);
                 self.jobs.push(job);
                 self.toast(ToastKind::Info, format!("Importing {name} into {}", client.project));

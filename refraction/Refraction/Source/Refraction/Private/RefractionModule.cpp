@@ -180,13 +180,13 @@ namespace Refraction
 		FLiveImports::Get().Enqueue(Paths, Depth, JobId);
 	}
 
-	/** Reference depth from Prism's settings (0 when references are off). */
+	/** Every reference when Prism's Import references is on, none when it is off. */
 	static int32 SettingsDepth()
 	{
 		FRefractionSettings S;
 		FString Error;
-		if (!S.Load(Error)) return 16;
-		return S.bImportReferences ? FMath::Max(1, S.ReferenceDepth) : 0;
+		if (!S.Load(Error)) return MAX_int32;
+		return S.ReferenceDepth();
 	}
 
 	// ------------------------------------------------------------------ job poller
@@ -425,7 +425,7 @@ private:
 						}
 						TArray<FString> Sources;
 						for (const FString& P : Packages) Sources.Add(S.Unredirect(P));
-						Refraction::RunImport(Sources, S.bImportReferences ? FMath::Max(1, S.ReferenceDepth) : 0, 0);
+						Refraction::RunImport(Sources, S.ReferenceDepth(), 0);
 					})));
 			}));
 		}

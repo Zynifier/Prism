@@ -8,7 +8,11 @@ public class Refraction : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PrivatePCHHeaderFile = "Private/RefractionPCH.h";
 		// MSVC 14.4x+ rejects UE 5.4's use of the clang-only __has_feature in preprocessor checks.
-		PrivateDefinitions.Add("__has_feature(x)=0");
+		// Clang has it built in, and redefining it there breaks the build (Mac, Linux, clang-cl).
+		if (Target.Platform == UnrealTargetPlatform.Win64 && Target.WindowsPlatform.Compiler.IsMSVC())
+		{
+			PrivateDefinitions.Add("__has_feature(x)=0");
+		}
 		bUseUnity = true;
 
 		PrivateDependencyModuleNames.AddRange(new string[]

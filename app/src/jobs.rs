@@ -272,7 +272,7 @@ fn run_export(bridge: &Bridge, req: &ExportRequest, job: &JobHandle, ctx: &egui:
                 "targetPath": rel,
                 "writeRaw": true,
                 "writeJson": true,
-                "includeReferences": generic.import_references && depth == 0,
+                "includeReferences": generic.import_references,
             });
             match bridge.export(&request.to_string()) {
                 Ok(result) => {

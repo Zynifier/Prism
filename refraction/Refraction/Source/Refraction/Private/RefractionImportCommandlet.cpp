@@ -29,7 +29,7 @@ int32 URefractionImportCommandlet::Main(const FString& Params)
 	if (Depth < 0)
 	{
 		FRefractionSettings S;
-		Depth = S.Load(Error) && S.bImportReferences ? FMath::Max(1, S.ReferenceDepth) : 0;
+		Depth = S.Load(Error) ? S.ReferenceDepth() : 0;
 	}
 	const bool bOk = Session.Run(Paths, Depth, 0, Error);
 	const FImportReport& R = Session.Report;

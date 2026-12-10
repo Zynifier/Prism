@@ -163,10 +163,12 @@ project.
 The plugin includes a commandlet, which is useful for testing and batch jobs:
 
 ```powershell
-UnrealEditor-Cmd.exe MyProject.uproject -run=RefractionImport -paths="/Game/A;/Game/B" -depth=4 -unattended
+UnrealEditor-Cmd.exe MyProject.uproject -run=RefractionImport -paths="/Game/A;/Game/B" -unattended
 ```
 
-Prism must be running with a profile loaded.
+References are imported when Import references is on in Prism. Add `-depth=N`
+to limit how many levels are followed (`-depth=0` imports only the listed
+paths). Prism must be running with a profile loaded.
 
 ## Repository layout
 
@@ -244,7 +246,8 @@ cargo run --release --manifest-path tools/logo/Cargo.toml
 
 The output goes to `assets/logo/`:
 
-* `prism-dark.svg` is Prism's app icon (also `prism.ico` and `prism.iconset`).
+* `prism-dark.svg` is Prism's app icon (also `prism.ico`). `prism-macos.svg`
+  and `prism.iconset` hold the macOS version, sized to Apple's icon grid.
 * `prism-light.svg` is Refraction's icon.
 * `prism-mark-*.svg` hold the mark on a transparent background.
 * `png/` holds sizes from 32 to 1024 px.

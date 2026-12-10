@@ -14,7 +14,8 @@ struct FRefractionSettings
 	// Generic
 	bool bSaveOnImport = true;
 	bool bImportReferences = true;
-	int32 ReferenceDepth = 16;
+	/** Reference levels to follow: all of them, or none when Import references is off. */
+	int32 ReferenceDepth() const { return bImportReferences ? MAX_int32 : 0; }
 	bool bOverwriteExisting = false;
 	bool bRedirectEngineContent = false;
 	FString EngineContentFolder = TEXT("/Game/Engine");

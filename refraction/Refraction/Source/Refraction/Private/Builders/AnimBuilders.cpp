@@ -59,16 +59,10 @@ namespace
 		{
 			const float Time = N.GetTime();
 			const float End = N.GetTime() + N.GetDuration();
-			if (UAnimMontage* Montage = Cast<UAnimMontage>(Anim))
-			{
-				N.LinkMontage(Montage, Time, N.GetSlotIndex());
-				if (N.NotifyStateClass) N.EndLink.LinkMontage(Montage, End, N.GetSlotIndex());
-			}
-			else
-			{
-				N.LinkSequence(Anim, Time);
-				if (N.NotifyStateClass) N.EndLink.LinkSequence(Anim, End);
-			}
+			// Montage notifies keep their slot; sequences have only slot 0.
+			const int32 Slot = Cast<UAnimMontage>(Anim) ? N.GetSlotIndex() : 0;
+			N.Link(Anim, Time, Slot);
+			if (N.NotifyStateClass) N.EndLink.Link(Anim, End, Slot);
 		}
 		Anim->RefreshCacheData();
 	}
@@ -211,7 +205,7 @@ namespace
 			if (!Montage) return;
 			for (FCompositeSection& Section : Montage->CompositeSections)
 			{
-				Section.LinkMontage(Montage, Section.GetTime(), Section.GetSlotIndex());
+				Section.Link(Montage, Section.GetTime(), Section.GetSlotIndex());
 			}
 			// Slot groups the skeleton does not know yet.
 			if (USkeleton* Skeleton = Montage->GetSkeleton())

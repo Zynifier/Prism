@@ -9,6 +9,9 @@ pub fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Reference depth meaning "every reference". Fits the bridge's 32-bit signed depth.
+pub const ALL_REFERENCES: u32 = i32::MAX as u32;
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Prism")
 }
@@ -81,8 +84,6 @@ pub struct GenericSettings {
     pub export_dir: String,
     pub save_assets_on_import: bool,
     pub import_references: bool,
-    /// How many reference levels to follow (1 = direct references only).
-    pub reference_depth: u32,
     /// Re-import assets that already exist in the project.
     pub overwrite_existing: bool,
     pub open_folder_after_export: bool,
@@ -102,7 +103,6 @@ impl Default for GenericSettings {
             export_dir: data_dir().join("Exports").to_string_lossy().into_owned(),
             save_assets_on_import: true,
             import_references: true,
-            reference_depth: 16,
             overwrite_existing: false,
             open_folder_after_export: false,
             redirect_engine_content: false,
