@@ -43,7 +43,7 @@
     <PropertyGroup>
       <_PrismCue4ParseIn>@(_PrismCue4Parse->'%(FullPath)')</_PrismCue4ParseIn>
       <!-- Keyed by the input and the patcher, so a CUE4Parse or IlFix update re-patches. -->
-      <_PrismIlFixKey>$([System.IO.File]::GetLastWriteTimeUtc('$(_PrismCue4ParseIn)').Ticks)-$([System.IO.File]::GetLastWriteTimeUtc('$(MSBuildThisFileDirectory)..\IlFix\Program.cs').Ticks)</_PrismIlFixKey>
+      <_PrismIlFixKey>$([System.IO.File]::GetLastWriteTime('$(_PrismCue4ParseIn)').Ticks)-$([System.IO.File]::GetLastWriteTime('$(MSBuildThisFileDirectory)..\IlFix\Program.cs').Ticks)</_PrismIlFixKey>
       <_PrismCue4ParseOut>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)ilfix\$(_PrismIlFixKey)\CUE4Parse.dll'))</_PrismCue4ParseOut>
     </PropertyGroup>
     <Error Condition="'$(_PrismCue4ParseIn)' == ''" Text="CUE4Parse.dll was not found among the NativeAOT references." />
