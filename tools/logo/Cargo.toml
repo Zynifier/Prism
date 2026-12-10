@@ -1,0 +1,11 @@
+[package]
+name = "prism-logo"
+version = "1.0.0"
+edition = "2024"
+publish = false
+description = "Generates the Prism / Refraction logo SVGs, PNGs and icons."
+
+[dependencies]
+resvg = "0.51.0"
+
+[workspace]

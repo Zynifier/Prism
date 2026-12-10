@@ -1,0 +1,27 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "Refraction",
+	"Description": "Imports game assets from Prism into the editor. Every setting lives in Prism.",
+	"Category": "Importers",
+	"CreatedBy": "Prism",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"EngineVersion": "5.4.0",
+	"Modules": [
+		{
+			"Name": "Refraction",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64", "Mac", "Linux" ]
+		}
+	],
+	"Plugins": [
+		{ "Name": "Niagara", "Enabled": true },
+		{ "Name": "Metasound", "Enabled": true },
+		{ "Name": "ControlRig", "Enabled": true },
+		{ "Name": "EnhancedInput", "Enabled": true }
+	]
+}

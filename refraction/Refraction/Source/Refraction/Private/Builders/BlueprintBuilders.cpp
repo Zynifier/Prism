@@ -1,0 +1,491 @@
+// Blueprints (actor/object, widget and animation blueprints).
+//
+// A cooked blueprint is its generated class: properties, functions, the
+// construction script, inherited component overrides, a widget tree and the
+// class default object. The builder creates a real blueprint asset and
+// rebuilds everything the editor needs from that: parent class, interfaces,
+// member variables (types, flags, replication), event dispatchers, function and
+// event signatures, components with their templates, widget trees and
+// animations, then compiles and applies the class defaults. Compiled script
+// bytecode is not turned back into graph nodes.
+
+#include "Builders/BuilderUtils.h"
+#include "Engine/Blueprint.h"
+#include "Engine/BlueprintGeneratedClass.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/InheritableComponentHandler.h"
+#include "Components/ActorComponent.h"
+#include "Kismet2/KismetEditorUtilities.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "EdGraphSchema_K2.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
+#include "K2Node_CustomEvent.h"
+#include "K2Node_Event.h"
+#include "WidgetBlueprint.h"
+#include "Blueprint/WidgetBlueprintGeneratedClass.h"
+#include "Blueprint/WidgetTree.h"
+#include "Animation/WidgetAnimation.h"
+#include "Animation/AnimBlueprint.h"
+#include "Animation/AnimBlueprintGeneratedClass.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "Components/Widget.h"
+
+namespace
+{
+	using namespace RefractionUtil;
+
+	struct FFlagName { const TCHAR* Name; uint64 Flag; };
+	const FFlagName GPropertyFlags[] = {
+		{ TEXT("Edit"), CPF_Edit }, { TEXT("BlueprintVisible"), CPF_BlueprintVisible }, { TEXT("BlueprintReadOnly"), CPF_BlueprintReadOnly },
+		{ TEXT("DisableEditOnInstance"), CPF_DisableEditOnInstance }, { TEXT("DisableEditOnTemplate"), CPF_DisableEditOnTemplate },
+		{ TEXT("EditConst"), CPF_EditConst }, { TEXT("Net"), CPF_Net }, { TEXT("RepNotify"), CPF_RepNotify },
+		{ TEXT("SaveGame"), CPF_SaveGame }, { TEXT("Transient"), CPF_Transient }, { TEXT("Config"), CPF_Config },
+		{ TEXT("Interp"), CPF_Interp }, { TEXT("ExposeOnSpawn"), CPF_ExposeOnSpawn }, { TEXT("AdvancedDisplay"), CPF_AdvancedDisplay },
+		{ TEXT("BlueprintAssignable"), CPF_BlueprintAssignable }, { TEXT("BlueprintCallable"), CPF_BlueprintCallable },
+		{ TEXT("InstancedReference"), CPF_InstancedReference }, { TEXT("DuplicateTransient"), CPF_DuplicateTransient },
+	};
+	const FFlagName GFunctionFlags[] = {
+		{ TEXT("FUNC_BlueprintPure"), FUNC_BlueprintPure }, { TEXT("FUNC_Const"), FUNC_Const }, { TEXT("FUNC_Static"), FUNC_Static },
+		{ TEXT("FUNC_Public"), FUNC_Public }, { TEXT("FUNC_Protected"), FUNC_Protected }, { TEXT("FUNC_Private"), FUNC_Private },
+		{ TEXT("FUNC_Net"), FUNC_Net }, { TEXT("FUNC_NetReliable"), FUNC_NetReliable }, { TEXT("FUNC_NetMulticast"), FUNC_NetMulticast },
+		{ TEXT("FUNC_NetServer"), FUNC_NetServer }, { TEXT("FUNC_NetClient"), FUNC_NetClient }, { TEXT("FUNC_BlueprintCallable"), FUNC_BlueprintCallable },
+		{ TEXT("FUNC_BlueprintEvent"), FUNC_BlueprintEvent }, { TEXT("FUNC_Exec"), FUNC_Exec },
+	};
+
+	uint64 ParseFlags(const FString& Text, const FFlagName* Table, int32 Count)
+	{
+		TArray<FString> Parts;
+		Text.ParseIntoArray(Parts, TEXT("|"), true);
+		uint64 Out = 0;
+		for (FString& P : Parts)
+		{
+			P.TrimStartAndEndInline();
+			for (int32 I = 0; I < Count; ++I) if (P == Table[I].Name) Out |= Table[I].Flag;
+		}
+		return Out;
+	}
+
+	bool IsParam(const FRJ& P) { return P.GetString(TEXT("PropertyFlags")).Contains(TEXT("Parm")); }
+	bool IsOutput(const FRJ& P)
+	{
+		const FString F = P.GetString(TEXT("PropertyFlags"));
+		return F.Contains(TEXT("ReturnParm")) || (F.Contains(TEXT("OutParm")) && !F.Contains(TEXT("ReferenceParm")));
+	}
+
+	/** Creates the export at `Index` (and its subtree) under `Outer`, registering each object with the session slot. */
+	void MapSubtree(FBuildContext& Ctx, int32 Index, UObject* Outer, UObject* Existing = nullptr)
+	{
+		FExportSlot& Slot = Ctx.Package.Slots[Index];
+		UObject* Obj = Existing;
+		if (!Obj)
+		{
+			UClass* Class = Ctx.Session.ResolveClass(Slot.Json.GetString(TEXT("Class")), &Ctx.Package, Slot.Json);
+			if (!Class || Class->HasAnyClassFlags(CLASS_Abstract)) return;
+			Obj = StaticFindObjectFast(nullptr, Outer, FName(*Slot.Name));
+			if (Obj && !Obj->IsA(Class)) Obj = nullptr;
+			if (!Obj) Obj = NewObject<UObject>(Outer, Class, FName(*Slot.Name), RF_Transactional | (Slot.Json.GetString(TEXT("Flags")).Contains(TEXT("RF_Public")) ? RF_Public : RF_NoFlags));
+		}
+		Slot.Object = Obj;
+		Slot.Class = Obj->GetClass();
+		Slot.bSkip = false;
+		Slot.bCreated = true;
+		for (int32 Child : ChildrenOf(Ctx.Package, Index)) MapSubtree(Ctx, Child, Obj);
+	}
+
+	class FBlueprintBuilder : public FRefractionBuilder
+	{
+	public:
+		/** Contents are rebuilt by Build before the session applies their properties. */
+		virtual bool ApplyPropertiesFirst() const override { return false; }
+		virtual bool AcceptSubobject(FBuildContext& Ctx, int32 ChildIndex) override { return false; }
+		virtual bool HandlesPostEdit() const override { return true; }
+		virtual bool SkipProperty(const FString& Name) const override { return true; }
+
+		virtual UObject* Create(FBuildContext& Ctx, UObject* Outer, UClass* Class, FName Name, EObjectFlags Flags) override
+		{
+			// Level blueprints belong to their map and are not rebuilt.
+			if (Ctx.Package.bIsMap || Outer != Ctx.Package.Package) return nullptr;
+
+			// UE5 writes "Super", UE4 "SuperStruct".
+			FRJ SuperRef = Ctx.Json().Get(TEXT("Super"));
+			if (!SuperRef) SuperRef = Ctx.Json().Get(TEXT("SuperStruct"));
+			UClass* Parent = Cast<UClass>(Ctx.Session.ResolveReference(SuperRef, &Ctx.Package));
+			if (!Parent && SuperRef.IsObject() && SuperRef.GetString(TEXT("ObjectPath")).StartsWith(TEXT("/Script/")))
+			{
+				// Native game parent: the game's mappings give its chain to the nearest engine class.
+				Parent = Ctx.Session.ResolveClass(SuperRef.GetString(TEXT("ObjectName")), &Ctx.Package, FRJ());
+				if (Parent && !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent)) Parent = nullptr;
+			}
+			if (!Parent)
+			{
+				// Native parent the project lacks: infer it from the class defaults' properties.
+				const FString DefaultName = TEXT("Default__") + Ctx.Slot().SourceName;
+				for (int32 I = 0; I < Ctx.Package.Slots.Num() && !Parent; ++I)
+				{
+					if (Ctx.Package.Slots[I].SourceName == DefaultName) Parent = Ctx.Session.InferNativeClass(Ctx.Package, I, true);
+				}
+				if (Parent) Ctx.Warn(FString::Printf(TEXT("native parent class is not in this project; using %s (inferred from its defaults)"), *Parent->GetName()));
+			}
+			if (!Parent || !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
+			{
+				Ctx.Warn(TEXT("blueprint parent class is missing or not blueprintable"));
+				return nullptr;
+			}
+
+			const FString AssetName = FPackageName::GetShortName(Ctx.Package.TargetPath);
+			TSubclassOf<UBlueprint> BlueprintClass = UBlueprint::StaticClass();
+			TSubclassOf<UBlueprintGeneratedClass> GeneratedClass = UBlueprintGeneratedClass::StaticClass();
+			if (Class->IsChildOf(UWidgetBlueprintGeneratedClass::StaticClass()))
+			{
+				BlueprintClass = UWidgetBlueprint::StaticClass();
+				GeneratedClass = UWidgetBlueprintGeneratedClass::StaticClass();
+			}
+			else if (Class->IsChildOf(UAnimBlueprintGeneratedClass::StaticClass()))
+			{
+				BlueprintClass = UAnimBlueprint::StaticClass();
+				GeneratedClass = UAnimBlueprintGeneratedClass::StaticClass();
+			}
+			EBlueprintType Type = BPTYPE_Normal;
+			const FString Tag = Ctx.Json().Get(TEXT("EditorTags")).GetString(TEXT("BlueprintType"));
+			if (Tag == TEXT("BPTYPE_FunctionLibrary")) Type = BPTYPE_FunctionLibrary;
+			else if (Tag == TEXT("BPTYPE_MacroLibrary")) Type = BPTYPE_MacroLibrary;
+			else if (Tag == TEXT("BPTYPE_Interface")) Type = BPTYPE_Interface;
+			else if (Parent->IsChildOf(UBlueprintFunctionLibrary::StaticClass())) Type = BPTYPE_FunctionLibrary;
+
+			UBlueprint* BP = FindObject<UBlueprint>(Ctx.Package.Package, *AssetName);
+			if (BP && BP->GetClass() != BlueprintClass) BP = nullptr;
+			if (!BP) BP = FKismetEditorUtilities::CreateBlueprint(Parent, Ctx.Package.Package, FName(*AssetName), Type, BlueprintClass, GeneratedClass, TEXT("Refraction"));
+			else if (BP->ParentClass != Parent)
+			{
+				BP->ParentClass = Parent;
+			}
+			if (!BP) return nullptr;
+			// References to the cooked class resolve to the generated class.
+			return BP->GeneratedClass;
+		}
+
+		virtual bool Build(FBuildContext& Ctx) override
+		{
+			UClass* Class = Cast<UClass>(Ctx.Object());
+			UBlueprint* BP = Class ? Cast<UBlueprint>(Class->ClassGeneratedBy) : nullptr;
+			if (!BP) return false;
+			const FRJ J = Ctx.Json();
+			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
+			const bool bWidgets = Settings.GetBool(TEXT("import_widget_trees"), true);
+
+			if (UAnimBlueprint* Anim = Cast<UAnimBlueprint>(BP))
+			{
+				Anim->TargetSkeleton = Cast<USkeleton>(Ctx.Session.ResolveReference(J.Get(TEXT("TargetSkeleton")), &Ctx.Package));
+				if (Settings.GetBool(TEXT("import_anim_graphs"), true)) Ctx.Warn(TEXT("anim graph nodes are compiled into the class and are not rebuilt; variables, functions and defaults are"));
+			}
+
+			// Interfaces.
+			const FRJ Interfaces = J.Get(TEXT("Interfaces"));
+			for (int32 I = 0; I < Interfaces.Num(); ++I)
+			{
+				if (UClass* Interface = Cast<UClass>(Ctx.Session.ResolveReference(Interfaces[I].Get(TEXT("Class")), &Ctx.Package)))
+				{
+					if (!BP->ParentClass->ImplementsInterface(Interface)) FBlueprintEditorUtils::ImplementNewInterface(BP, Interface->GetClassPathName());
+				}
+			}
+
+			TSet<FString> Reserved = { TEXT("UberGraphFrame") };
+			const TArray<int32> Children = ChildrenOf(Ctx.Package, Ctx.Index);
+
+			// Components from the construction script and inherited overrides.
+			for (int32 Child : Children)
+			{
+				const FExportSlot& S = Ctx.Package.Slots[Child];
+				if (S.Type == TEXT("SimpleConstructionScript")) BuildConstructionScript(Ctx, BP, S.Json, Reserved);
+				else if (S.Type == TEXT("InheritableComponentHandler")) BuildInheritedOverrides(Ctx, BP, S.Json);
+			}
+
+			// Widget tree and animations.
+			if (UWidgetBlueprint* WBP = Cast<UWidgetBlueprint>(BP))
+			{
+				for (int32 Child : Children)
+				{
+					const FExportSlot& S = Ctx.Package.Slots[Child];
+					if (S.Type == TEXT("WidgetTree") && bWidgets)
+					{
+						MapSubtree(Ctx, Child, WBP, WBP->WidgetTree);
+						for (int32 W = 0; W < Ctx.Package.Slots.Num(); ++W)
+						{
+							if (UWidget* Widget = Cast<UWidget>(Ctx.Package.Slots[W].Object); Widget && Widget->IsIn(WBP->WidgetTree))
+							{
+								Reserved.Add(Widget->GetName());
+								if (Ctx.Package.Slots[W].Json.Get(TEXT("Properties")).GetBool(TEXT("bIsVariable"))) Widget->bIsVariable = true;
+							}
+						}
+					}
+					else if (S.Type == TEXT("WidgetAnimation"))
+					{
+						MapSubtree(Ctx, Child, WBP);
+						if (UWidgetAnimation* A = Cast<UWidgetAnimation>(Ctx.Package.Slots[Child].Object))
+						{
+							WBP->Animations.AddUnique(A);
+							Reserved.Add(A->GetName());
+						}
+					}
+				}
+			}
+
+			// Event dispatchers, then member variables.
+			for (const FRJ& P : PropertyList(Ctx, J))
+			{
+				const FString Name = P.GetString(TEXT("Name"));
+				if (Reserved.Contains(Name) || FindFProperty<FProperty>(BP->ParentClass, *Name)) continue;
+				if (P.GetString(TEXT("Type")) == TEXT("MulticastDelegateProperty") || P.GetString(TEXT("Type")) == TEXT("MulticastInlineDelegateProperty"))
+				{
+					AddDispatcher(Ctx, BP, P);
+					continue;
+				}
+				AddVariable(Ctx, BP, P);
+			}
+
+			// Functions and events (signatures; graph logic stays compiled).
+			if (Settings.GetBool(TEXT("import_functions"), true))
+			{
+				for (int32 Child : Children)
+				{
+					const FExportSlot& S = Ctx.Package.Slots[Child];
+					if (S.Type == TEXT("Function")) AddFunction(Ctx, BP, S.Json);
+				}
+			}
+
+			FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+			return true;
+		}
+
+		virtual void Finish(FBuildContext& Ctx) override
+		{
+			UClass* Class = Cast<UClass>(Ctx.Object());
+			UBlueprint* BP = Class ? Cast<UBlueprint>(Class->ClassGeneratedBy) : nullptr;
+			if (!BP) return;
+			FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
+
+			// Class defaults: default subobjects first, then the defaults object itself.
+			UObject* CDO = BP->GeneratedClass ? BP->GeneratedClass->GetDefaultObject() : nullptr;
+			if (CDO && Ctx.Settings().Section(TEXT("blueprints")).GetBool(TEXT("import_defaults"), true))
+			{
+				for (int32 I = 0; I < Ctx.Package.Slots.Num(); ++I)
+				{
+					FExportSlot& S = Ctx.Package.Slots[I];
+					if (!S.bIsDefaultObject) continue;
+					for (int32 Sub : ChildrenOf(Ctx.Package, I))
+					{
+						if (UObject* Existing = StaticFindObjectFast(nullptr, CDO, FName(*Ctx.Package.Slots[Sub].Name)))
+						{
+							Ctx.Package.Slots[Sub].Object = Existing;
+						}
+					}
+					S.Object = CDO;
+					for (int32 Sub : ChildrenOf(Ctx.Package, I)) ApplyObject(Ctx, Ctx.Package.Slots[Sub].Object, Ctx.Package.Slots[Sub].Json);
+					if (FRJ Props = S.Json.Get(TEXT("Properties")))
+					{
+						// The event graph frame is created by compilation, not stored data.
+						struct FDefaultsFilter : FRefractionBuilder
+						{
+							virtual bool SkipProperty(const FString& Name) const override { return Name == TEXT("UberGraphFrame"); }
+						} Filter;
+						RefractionApplyStruct(Ctx.Session, &Ctx.Package, CDO->GetClass(), CDO, Props, CDO, &Filter, true);
+					}
+				}
+				CDO->MarkPackageDirty();
+			}
+			FAssetRegistryModule::AssetCreated(BP);
+			BP->MarkPackageDirty();
+		}
+
+	private:
+		void AddVariable(FBuildContext& Ctx, UBlueprint* BP, const FRJ& P)
+		{
+			FEdGraphPinType Pin;
+			const FString Name = P.GetString(TEXT("Name"));
+			if (!PinTypeFromJson(Ctx, P, Pin))
+			{
+				Ctx.Warn(FString::Printf(TEXT("variable %s has unsupported type %s"), *Name, *P.GetString(TEXT("Type"))));
+				return;
+			}
+			if (FBlueprintEditorUtils::FindNewVariableIndex(BP, FName(*Name)) == INDEX_NONE && !FBlueprintEditorUtils::AddMemberVariable(BP, FName(*Name), Pin)) return;
+			const int32 Index = FBlueprintEditorUtils::FindNewVariableIndex(BP, FName(*Name));
+			if (Index == INDEX_NONE) return;
+			FBPVariableDescription& Var = BP->NewVariables[Index];
+			Var.VarType = Pin;
+			Var.PropertyFlags = (Var.PropertyFlags & ~(CPF_Edit | CPF_DisableEditOnInstance | CPF_BlueprintReadOnly))
+				| ParseFlags(P.GetString(TEXT("PropertyFlags")), GPropertyFlags, UE_ARRAY_COUNT(GPropertyFlags));
+			const FString RepNotify = P.GetString(TEXT("RepNotifyFunc"));
+			if (!RepNotify.IsEmpty() && RepNotify != TEXT("None")) Var.RepNotifyFunc = FName(*RepNotify);
+			const FString Condition = P.GetString(TEXT("BlueprintReplicationCondition"));
+			if (!Condition.IsEmpty())
+			{
+				const int64 Value = StaticEnum<ELifetimeCondition>()->GetValueByNameString(Condition.Contains(TEXT("::")) ? Condition.Mid(Condition.Find(TEXT("::")) + 2) : Condition);
+				if (Value != INDEX_NONE) Var.ReplicationCondition = (ELifetimeCondition)Value;
+			}
+		}
+
+		void AddDispatcher(FBuildContext& Ctx, UBlueprint* BP, const FRJ& P)
+		{
+			const FName Name(*P.GetString(TEXT("Name")));
+			FEdGraphPinType Pin;
+			Pin.PinCategory = UEdGraphSchema_K2::PC_MCDelegate;
+			if (FBlueprintEditorUtils::FindNewVariableIndex(BP, Name) != INDEX_NONE) return;
+			if (!FBlueprintEditorUtils::AddMemberVariable(BP, Name, Pin)) return;
+			UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, Name, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+			const UEdGraphSchema_K2* K2 = GetDefault<UEdGraphSchema_K2>();
+			K2->CreateDefaultNodesForGraph(*Graph);
+			K2->CreateFunctionGraphTerminators(*Graph, (UClass*)nullptr);
+			K2->AddExtraFunctionFlags(Graph, FUNC_BlueprintCallable | FUNC_BlueprintEvent | FUNC_Public);
+			K2->MarkFunctionEntryAsEditable(Graph, true);
+			BP->DelegateSignatureGraphs.Add(Graph);
+
+			// Parameters come from the "<Name>__DelegateSignature" function.
+			const FRJ Signature = Deref(Ctx, P.Get(TEXT("SignatureFunction")));
+			TArray<UK2Node_FunctionEntry*> Entries;
+			Graph->GetNodesOfClass(Entries);
+			if (Entries.Num() == 1 && Signature.IsObject())
+			{
+				for (const FRJ& Param : PropertyList(Ctx, Signature))
+				{
+					FEdGraphPinType ParamPin;
+					if (IsParam(Param) && PinTypeFromJson(Ctx, Param, ParamPin)) Entries[0]->CreateUserDefinedPin(FName(*Param.GetString(TEXT("Name"))), ParamPin, EGPD_Output, false);
+				}
+			}
+		}
+
+		void AddFunction(FBuildContext& Ctx, UBlueprint* BP, const FRJ& F)
+		{
+			const FString Name = F.GetString(TEXT("Name"));
+			const FString FlagsText = F.GetString(TEXT("FunctionFlags"));
+			if (Name.StartsWith(TEXT("ExecuteUbergraph")) || Name.EndsWith(TEXT("__DelegateSignature")) || FlagsText.Contains(TEXT("FUNC_UbergraphFunction"))) return;
+			if (Name.StartsWith(TEXT("OnRep_")) == false && Name.StartsWith(TEXT("BndEvt__"))) return; // component bound events live with their components
+			const bool bEvent = FlagsText.Contains(TEXT("FUNC_Event"));
+			UFunction* Parent = BP->ParentClass ? BP->ParentClass->FindFunctionByName(FName(*Name)) : nullptr;
+
+			if (bEvent)
+			{
+				UEdGraph* EventGraph = FBlueprintEditorUtils::FindEventGraph(BP);
+				if (!EventGraph) return;
+				if (Parent)
+				{
+					int32 PosY = 0;
+					FKismetEditorUtilities::AddDefaultEventNode(BP, EventGraph, FName(*Name), Parent->GetOwnerClass(), PosY);
+					return;
+				}
+				UK2Node_CustomEvent* Node = NewObject<UK2Node_CustomEvent>(EventGraph);
+				Node->CustomFunctionName = FName(*Name);
+				Node->CreateNewGuid();
+				Node->PostPlacedNewNode();
+				Node->AllocateDefaultPins();
+				Node->NodePosY = EventGraph->Nodes.Num() * 160;
+				EventGraph->AddNode(Node, false, false);
+				Node->FunctionFlags |= (uint32)ParseFlags(FlagsText, GFunctionFlags, UE_ARRAY_COUNT(GFunctionFlags)) & (FUNC_Net | FUNC_NetReliable | FUNC_NetMulticast | FUNC_NetServer | FUNC_NetClient);
+				for (const FRJ& Param : PropertyList(Ctx, F))
+				{
+					FEdGraphPinType Pin;
+					if (IsParam(Param) && PinTypeFromJson(Ctx, Param, Pin)) Node->CreateUserDefinedPin(FName(*Param.GetString(TEXT("Name"))), Pin, EGPD_Output, false);
+				}
+				return;
+			}
+
+			if (FindObject<UEdGraph>(BP, *Name)) return;
+			UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, FName(*Name), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
+			if (Parent)
+			{
+				// Override of a parent function: the signature comes from the parent.
+				FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, Graph, false, Parent->GetOwnerClass());
+				return;
+			}
+			FBlueprintEditorUtils::AddFunctionGraph<UClass>(BP, Graph, true, nullptr);
+			TArray<UK2Node_FunctionEntry*> Entries;
+			Graph->GetNodesOfClass(Entries);
+			if (Entries.Num() != 1) return;
+			UK2Node_FunctionEntry* Entry = Entries[0];
+			const uint64 Flags = ParseFlags(FlagsText, GFunctionFlags, UE_ARRAY_COUNT(GFunctionFlags));
+			Entry->SetExtraFlags((int32)(Flags & (FUNC_BlueprintPure | FUNC_Const | FUNC_Static | FUNC_Public | FUNC_Protected | FUNC_Private | FUNC_BlueprintCallable | FUNC_BlueprintEvent | FUNC_Exec)));
+			UK2Node_FunctionResult* Result = nullptr;
+			for (const FRJ& Param : PropertyList(Ctx, F))
+			{
+				FEdGraphPinType Pin;
+				if (!IsParam(Param) || !PinTypeFromJson(Ctx, Param, Pin)) continue;
+				const FName PinName(*Param.GetString(TEXT("Name")));
+				if (IsOutput(Param))
+				{
+					if (!Result) Result = FBlueprintEditorUtils::FindOrCreateFunctionResultNode(Entry);
+					if (Result) Result->CreateUserDefinedPin(PinName, Pin, EGPD_Input, false);
+				}
+				else
+				{
+					Pin.bIsReference = Param.GetString(TEXT("PropertyFlags")).Contains(TEXT("ReferenceParm"));
+					Entry->CreateUserDefinedPin(PinName, Pin, EGPD_Output, false);
+				}
+			}
+		}
+
+		void BuildConstructionScript(FBuildContext& Ctx, UBlueprint* BP, const FRJ& ScsJson, TSet<FString>& Reserved)
+		{
+			if (!Ctx.Settings().Section(TEXT("blueprints")).GetBool(TEXT("import_components"), true)) return;
+			USimpleConstructionScript* SCS = BP->SimpleConstructionScript;
+			if (!SCS) return;
+			const FRJ Props = ScsJson.Get(TEXT("Properties"));
+			const FRJ Roots = Props.Get(TEXT("RootNodes"));
+			for (int32 I = 0; I < Roots.Num(); ++I) AddNode(Ctx, BP, SCS, nullptr, ExportIndexOf(Roots[I]), Reserved);
+		}
+
+		void AddNode(FBuildContext& Ctx, UBlueprint* BP, USimpleConstructionScript* SCS, USCS_Node* Parent, int32 Index, TSet<FString>& Reserved)
+		{
+			if (!Ctx.Package.Slots.IsValidIndex(Index)) return;
+			const FRJ Props = Ctx.Package.Slots[Index].Json.Get(TEXT("Properties"));
+			UClass* ComponentClass = Cast<UClass>(Ctx.Session.ResolveReference(Props.Get(TEXT("ComponentClass")), &Ctx.Package));
+			if (!ComponentClass) return;
+			const FName VarName(*Props.GetString(TEXT("InternalVariableName")));
+			USCS_Node* Node = SCS->FindSCSNode(VarName);
+			if (!Node)
+			{
+				Node = SCS->CreateNode(ComponentClass, VarName);
+				if (Parent) Parent->AddChildNode(Node);
+				else SCS->AddNode(Node);
+			}
+			Reserved.Add(VarName.ToString());
+			const FString ParentName = Props.GetString(TEXT("ParentComponentOrVariableName"));
+			if (!Parent && !ParentName.IsEmpty() && ParentName != TEXT("None"))
+			{
+				Node->ParentComponentOrVariableName = FName(*ParentName);
+				Node->ParentComponentOwnerClassName = FName(*Props.GetString(TEXT("ParentComponentOwnerClassName")));
+				Node->bIsParentComponentNative = Props.GetBool(TEXT("bIsParentComponentNative"));
+			}
+			Node->AttachToName = FName(*Props.GetString(TEXT("AttachToName"), TEXT("None")));
+			FGuid::Parse(Props.GetString(TEXT("VariableGuid")).Replace(TEXT("-"), TEXT("")), Node->VariableGuid);
+
+			// The cooked template's properties land on the node's template.
+			const int32 Template = ExportIndexOf(Props.Get(TEXT("ComponentTemplate")));
+			if (Ctx.Package.Slots.IsValidIndex(Template) && Node->ComponentTemplate) MapSubtree(Ctx, Template, Node->ComponentTemplate->GetOuter(), Node->ComponentTemplate);
+
+			const FRJ Children = Props.Get(TEXT("ChildNodes"));
+			for (int32 I = 0; I < Children.Num(); ++I) AddNode(Ctx, BP, SCS, Node, ExportIndexOf(Children[I]), Reserved);
+		}
+
+		void BuildInheritedOverrides(FBuildContext& Ctx, UBlueprint* BP, const FRJ& IchJson)
+		{
+			const FRJ Records = IchJson.Get(TEXT("Properties")).Get(TEXT("Records"));
+			if (Records.Num() == 0) return;
+			UInheritableComponentHandler* Handler = BP->GetInheritableComponentHandler(true);
+			for (int32 I = 0; I < Records.Num(); ++I)
+			{
+				const FRJ Key = Records[I].Get(TEXT("ComponentKey"));
+				UClass* Owner = Cast<UClass>(Ctx.Session.ResolveReference(Key.Get(TEXT("OwnerClass")), &Ctx.Package));
+				UBlueprintGeneratedClass* OwnerBP = Cast<UBlueprintGeneratedClass>(Owner);
+				USCS_Node* Node = OwnerBP && OwnerBP->SimpleConstructionScript ? OwnerBP->SimpleConstructionScript->FindSCSNode(FName(*Key.GetString(TEXT("SCSVariableName")))) : nullptr;
+				if (!Node) continue;
+				UActorComponent* Template = Handler->CreateOverridenComponentTemplate(FComponentKey(Node));
+				const int32 Index = ExportIndexOf(Records[I].Get(TEXT("ComponentTemplate")));
+				if (Template && Ctx.Package.Slots.IsValidIndex(Index)) MapSubtree(Ctx, Index, Template->GetOuter(), Template);
+			}
+		}
+	};
+}
+
+REFRACTION_BUILDER("BlueprintGeneratedClass", FBlueprintBuilder);

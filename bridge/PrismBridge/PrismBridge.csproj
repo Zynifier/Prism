@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <IlcOptimizationPreference>Speed</IlcOptimizationPreference>
+    <SelfContained>true</SelfContained>
+    <TrimMode>partial</TrimMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);IL2026;IL2104;IL3050;IL3053;IL2072;IL2075;NU1902</NoWarn>
+    <AssemblyName>prism_bridge</AssemblyName>
+    <RootNamespace>PrismBridge</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <TrimmerRootAssembly Include="CUE4Parse" />
+    <!-- CUE4Parse builds enum arrays at run time (Enum.GetValues); NativeAOT needs them listed. Regenerate when updating CUE4Parse. -->
+    <RdXmlFile Include="rd.xml" />
+    <TrimmerRootAssembly Include="Newtonsoft.Json" />
+    <TrimmerRootAssembly Include="CUE4Parse-Conversion" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="CUE4Parse" Version="1.2.2.202612" />
+    <PackageReference Include="CUE4Parse-Conversion" Version="1.2.2.202612" />
+  </ItemGroup>
+
+  <!--
+    CUE4Parse creates some delegates against overriding generic virtual methods
+    (FAssetArchive::Read<int>), which NativeAOT cannot look up at run time. IlFix
+    rewrites them to the slot-defining method before compilation; behavior is unchanged.
+  -->
+  <PropertyGroup>
+    <IlFixProject>$(MSBuildThisFileDirectory)..\IlFix\IlFix.csproj</IlFixProject>
+  </PropertyGroup>
+  <Target Name="PrismPatchCUE4Parse" AfterTargets="_ComputeIlcCompileInputs">
+    <ItemGroup>
+      <_PrismCue4Parse Include="@(IlcReference)" Condition="'%(Filename)%(Extension)' == 'CUE4Parse.dll'" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_PrismCue4ParseIn>@(_PrismCue4Parse->'%(FullPath)')</_PrismCue4ParseIn>
+      <!-- Keyed by the input and the patcher, so a CUE4Parse or IlFix update re-patches. -->
+      <_PrismIlFixKey>$([System.IO.File]::GetLastWriteTimeUtc('$(_PrismCue4ParseIn)').Ticks)-$([System.IO.File]::GetLastWriteTimeUtc('$(MSBuildThisFileDirectory)..\IlFix\Program.cs').Ticks)</_PrismIlFixKey>
+      <_PrismCue4ParseOut>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)ilfix\$(_PrismIlFixKey)\CUE4Parse.dll'))</_PrismCue4ParseOut>
+    </PropertyGroup>
+    <Error Condition="'$(_PrismCue4ParseIn)' == ''" Text="CUE4Parse.dll was not found among the NativeAOT references." />
+    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_PrismCue4ParseOut)'))" />
+    <MSBuild Projects="$(IlFixProject)" Targets="Restore" Properties="Configuration=Release" Condition="!Exists('$(_PrismCue4ParseOut)')" />
+    <MSBuild Projects="$(IlFixProject)" Targets="Build" Properties="Configuration=Release" Condition="!Exists('$(_PrismCue4ParseOut)')" />
+    <Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)..\IlFix\bin\Release\net10.0\IlFix.dll&quot; &quot;$(_PrismCue4ParseIn)&quot; &quot;$(_PrismCue4ParseOut)&quot;" Condition="!Exists('$(_PrismCue4ParseOut)')" />
+    <ItemGroup>
+      <IlcReference Remove="@(_PrismCue4Parse)" />
+      <IlcReference Include="$(_PrismCue4ParseOut)" />
+    </ItemGroup>
+  </Target>
+</Project>
