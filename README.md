@@ -1,88 +1,115 @@
 # Prism
 
-Prism is part 1 of a two-part toolchain: a fast, cross-platform (Windows + macOS)
-desktop app that browses Unreal Engine game containers (`.pak` / `.utoc`) with
-[CUE4Parse](https://github.com/FabianFG/CUE4Parse) and exports assets for the
-Unreal Editor-side importer (part 2).
+Prism opens a shipped Unreal Engine game and rebuilds its assets in your own
+Unreal project.
 
-## Architecture
+It has two parts:
 
-```
-Prism/
-├── app/      Rust + egui application (UI, file index, export jobs, settings)
-├── bridge/   C# CUE4Parse bridge, compiled with .NET NativeAOT into a native
-│             shared library (prism_bridge.dll / .dylib) with a small C ABI
-├── build.ps1 Windows build
-└── build.sh  macOS / Linux build
-```
+* **Prism**, a desktop app for Windows and macOS. It mounts the game's `.pak`
+  and `.utoc` containers with [CUE4Parse](https://github.com/FabianFG/CUE4Parse),
+  lets you browse and search every file, and decodes assets.
+* **Refraction**, an Unreal Editor 5.4 plugin. It takes assets from Prism and
+  creates them in the open project, with their references.
 
-* **No .NET runtime needed at run time.** The bridge is AOT-compiled to native
-  code; the Rust app loads it with `libloading` and talks to it over a C ABI
-  (`prism_load`, `prism_list_files`, `prism_asset_info`, `prism_asset_json`,
-  `prism_export`, …). Strings cross the boundary as UTF-8 and are freed with
-  `prism_free`.
-* **Every bridge call runs on a worker thread**, so the UI never blocks.
-* **The file index is a single string buffer plus offsets** (a million files fit
-  in a few dozen MB). Search is a linear scan over a lowercase copy of that buffer
-  on a background thread. Every list and tree is virtualized, so only visible rows
-  are laid out.
-* The release profile uses thin LTO, `codegen-units = 1` and stripped binaries.
+Every setting lives in Prism. The editor side only adds a right-click entry on
+assets and folders.
 
-## Features
+## How it works
 
-* **Home**: the loaded profile with stats, live export progress, and every profile
-  ordered by last opened, each with Load and Edit.
-* **Files**: a folder tree, a virtualized asset list, and global search
-  (<kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd>). Arrow keys move the selection, Enter opens it,
-  and Backspace goes up a folder.
-  * The list holds every file inside the mounted containers, including non-asset
-    files. Loose files on disk are excluded.
-  * The detail panel shows the asset type, path, package path, and the
-    **redirected path** produced by your redirect rules.
-  * **Export to UE** exports a file or a whole folder.
-  * **Double-click** an asset to open the JSON viewer. It has a raw view with
-    syntax highlighting, line numbers and find, and a collapsible tree view. You
-    can copy the JSON or save it with "Save as".
-* **Settings**
-  * **Profiles** has two tabs:
-    * **General**: name, game directory, engine version, and mappings.
-    * **AES** (always the last tab): the main key and dynamic keys. Containers
-      that could not be mounted are listed with one-click "Add".
-  * **Asset Settings** has three tabs:
-    * **Generic**: export folder, save on import, import references, and more.
-    * **Levels**: actors, sublevels, terrain, foliage, and more.
-    * **Blueprints**: logic, variables, components, and more.
-  * **Redirection** covers asset path redirects (longest prefix wins, with a live
-    tester), property redirects (optionally per class), and class redirects.
-  * **Themes**: *OLED Dark* (pitch black, white accents) and *Light*. Switching
-    cross-fades. You can also turn animations and the cursor "flashlight" glow on
-    or off, and set the UI scale.
+1. Load a game profile in Prism.
+2. Open your project in Unreal Editor 5.4 with Refraction installed. Prism's
+   status bar shows `Refraction: <project> (UE 5.4)` once the editor connects.
+3. Pick an asset or folder in Prism's file browser and click **Export to UE**,
+   or right-click in the editor's Content Browser:
+   * **Refract** on assets re-imports them from the game.
+   * **Refract Folder...** on a folder shows how many packages the game has
+     there and imports them.
+4. The import runs in the background. The editor stays usable, and a
+   notification shows progress with a Cancel button. Prism's Home page shows
+   the same progress.
 
-Settings are saved automatically to:
+If no editor is connected, Export to UE writes the raw packages and their JSON
+to the export folder instead.
+
+## What gets imported
+
+Refraction rebuilds each asset from the engine's own reflection data. Every
+property the editor's class has is filled in from the game's data, including
+structs, arrays, maps, sets, enums, text, soft references and instanced
+subobjects. Data that is not stored as properties gets a dedicated builder:
+
+| Asset | What is rebuilt |
+|---|---|
+| Textures (2D, cube, array, volume, light profile) | Source pixels from every mip and slice; HDR stays float |
+| Static meshes | LODs, UV channels, colors, sections, materials, sockets, collision |
+| Skeletal meshes, skeletons, physics assets | Reference skeleton, skin weights, morph targets, bodies and constraints |
+| Animation sequences, montages, composites, blend spaces | Bone tracks and curves (additives rebuilt on their base pose), notifies, sections, slots, samples |
+| Sound waves, sound cues | PCM audio (Bink, Opus, Vorbis, ADPCM and RAD are decoded with the editor's own decoders), cue graphs |
+| Materials, material functions, instances, parameter collections | Full graph when editor data is present; otherwise a graph of every parameter wired to its output |
+| Blueprints, widget and animation blueprints | Parent class, variables, components, function signatures, class defaults |
+| Data tables, curve tables, string tables, user-defined structs and enums | Rows, curves, entries, members and defaults |
+| Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data |
+| Cascade particle systems, vector fields | Modules, including the distributions that cooking strips, and field data |
+| Fonts and font faces | Font data and settings |
+| Maps | World, level, actors and components, filtered by the Levels settings |
+
+Anything else, such as data assets, curves, physical materials and behavior
+trees, comes through the property importer.
+
+When the game uses a class or struct the project doesn't have, Refraction
+works around it:
+
+* **Classes.** It reads the class's parent chain from the game's mappings file
+  and uses the nearest engine class. If there is no mappings entry, it picks one
+  from how the object is referenced.
+* **Data table row structs.** A game-only row struct is rebuilt as a
+  user-defined struct (with its enums) under the **Native types folder** set in
+  Asset Settings → Tables, so no column is lost.
+
+### Limits
+
+* **Cooked graphs.** Cooked games don't contain material, Niagara or Blueprint
+  editor graphs:
+  * Materials without editor data get a parameter graph, not the authored one.
+  * Niagara scripts are imported without their module stacks.
+  * Blueprint event graphs and animation graphs are not rebuilt yet.
+* **CUE4Parse format support.** Assets CUE4Parse cannot read are reported as
+  failed:
+  * static and skeletal meshes from very old engines (UE 4.16);
+  * static meshes from some pre-release UE 5.4 builds.
+* **World Partition.** External actors are stored outside the map package and
+  are not imported.
+* **Plugins.** Classes from plugins have to be enabled in your project to be
+  created.
+* **Engine version.** Refraction targets Unreal Engine 5.4.
+
+## Prism features
+
+* **Files**: a folder tree, a virtualized list of every file in the mounted
+  containers, and global search (<kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd>). The detail
+  panel shows the asset type, package path and the redirected path your rules
+  produce.
+* **JSON viewer**: double-click an asset to see its parsed exports as
+  highlighted text with find, or as a collapsible tree.
+* **Home**: the loaded profile, import progress, and recent profiles.
+* **Settings**:
+  * **Profiles**: game directory, engine version, mappings file, and AES keys.
+    Containers that failed to mount are listed with a one-click "Add".
+  * **Asset Settings**: Generic, Textures, Meshes, Animation, Audio, Materials,
+    Tables, Levels, Blueprints and Blacklist.
+  * **Redirection**: path redirects (longest prefix wins, with a live tester),
+    property redirects and class redirects, each scoped to a profile if you want.
+  * **Refraction**: connection status, server port, and **Install into
+    project**, which copies the packaged plugin into a project's `Plugins`
+    folder.
+  * **Themes** and **Discord**.
+
+Settings are saved automatically:
 
 * Windows: `%APPDATA%\Prism\config.json`
 * macOS: `~/Library/Application Support/Prism/config.json`
 
-## Export layout (contract for part 2)
-
-Exports go to `<Export folder>/<Profile name>/`:
-
-```
-raw/<RedirectedPath>.uasset|.uexp|.ubulk|...   raw package parts
-json/<RedirectedPath>.json                      parsed exports
-.prism/jobs/<millis>-<name>.json                job manifest
-.prism/latest.txt                               path of the newest manifest
-```
-
-Each manifest records the following:
-
-* For each item: `source` (container path), `uePath` (original package path),
-  `targetPath` (after path redirects), `files` (relative to the profile folder),
-  `references`, and `depth`.
-* The full asset settings (Generic, Levels, Blueprints).
-* The enabled property and class redirects.
-
-The importer applies these in the editor.
+Start Prism with `--profile <name>` to load a profile on launch.
 
 ## Building
 
@@ -91,86 +118,143 @@ The importer applies these in the editor.
 Requirements:
 
 * .NET 10 SDK
-* Visual Studio 2022 with the *Desktop development with C++* workload, which
-  NativeAOT needs for linking
-* Rust (via rustup)
+* Visual Studio 2022 or later with *Desktop development with C++* (NativeAOT
+  links with MSVC)
+* Rust (rustup)
+* Unreal Engine 5.4, only for packaging the plugin
 
 ```powershell
 .\build.ps1
 ```
 
-The output is `dist\Prism\Prism.exe`, with `prism_bridge.dll` next to it.
+This produces `dist\Prism\Prism.exe` with `prism_bridge.dll` next to it.
+
+To package Refraction into `dist\Refraction` as well:
+
+```powershell
+.\build.ps1 -PackagePlugin -EngineDir "C:\Program Files\Epic Games\UE_5.4"
+```
 
 ### macOS
 
-Requirements:
-
-* .NET 10 SDK
-* Xcode command line tools
-* Rust
+Requirements: .NET 10 SDK, Xcode command line tools and Rust.
 
 ```bash
 ./build.sh
 ```
 
-The output is `dist/Prism.app`, with the bridge in `Contents/Frameworks`. Build
-on the Mac you target, because NativeAOT does not cross-compile between
-operating systems. Run with `RID_OVERRIDE=osx-x64` to build the bridge for an
-Intel Mac on Apple Silicon.
+This produces `dist/Prism.app`, with the bridge in `Contents/Frameworks`.
 
-### Bridge lookup
+NativeAOT doesn't cross-compile between operating systems, so build on the Mac
+you target. To build the bridge for Intel on an Apple Silicon Mac, set
+`RID_OVERRIDE=osx-x64`.
 
-Prism looks for the bridge in these places:
+### Installing Refraction
 
-* `PRISM_BRIDGE`, a file or a folder
-* next to the executable
-* `./bridge/` under the executable's folder
-* `../Frameworks/` (inside a macOS app bundle)
+Use Settings → Refraction → **Install into project** in Prism. You can also copy
+`dist/Refraction` into `<YourProject>/Plugins/Refraction` yourself.
+
+C++ projects can build the plugin from source instead: copy
+`refraction/Refraction` into the project's `Plugins` folder and build the
+project.
+
+### Headless imports
+
+The plugin includes a commandlet, which is useful for testing and batch jobs:
+
+```powershell
+UnrealEditor-Cmd.exe MyProject.uproject -run=RefractionImport -paths="/Game/A;/Game/B" -depth=4 -unattended
+```
+
+Prism must be running with a profile loaded.
+
+## Repository layout
+
+```
+app/          Rust + egui desktop app: UI, file index, settings, import server
+bridge/       C# bridge over CUE4Parse, compiled with NativeAOT into prism_bridge
+  IlFix/      Patches CUE4Parse before AOT compilation (see below)
+refraction/   Refraction, the Unreal Editor plugin (C++)
+tools/logo/   Generates the logo files in assets/logo
+assets/       Logo and icons
+build.ps1     Windows build
+build.sh      macOS / Linux build
+```
+
+## Architecture
+
+### Bridge
+
+* CUE4Parse and CUE4Parse-Conversion are compiled ahead of time to a native
+  library, so no .NET runtime is needed at run time.
+* The Rust app loads the library and calls it over a small C ABI.
+* Requests are JSON. Replies are `PRB1` frames: a JSON header followed by
+  binary data such as pixels, vertices, animation keys or PCM.
+* The bridge decodes everything, so the editor only creates objects.
+
+#### IlFix
+
+NativeAOT can't resolve some generic virtual method delegates in CUE4Parse. The
+build runs `IlFix` with Mono.Cecil first, retargeting them to their base
+methods. Behavior is unchanged.
+
+### Import server
+
+Prism listens on `127.0.0.1` (port 47311 by default) and writes a discovery file
+next to its config, `refraction.json`, with the port and a random token.
+
+* Refraction sends that token with every request. Requests from browsers are
+  refused.
+* One `resolve` call returns the whole dependency closure in import order.
+* Refraction fetches packages and their decoded payloads on worker threads
+  while the game thread builds earlier ones.
+
+### Refraction
+
+* Each import is a session that walks the packages in order.
+* For every export it creates the object, applies the properties, runs the
+  asset's builder if it has one, and finishes with the editor's own rebuild
+  steps.
+* Work is split into slices of about 12 ms per frame, so the editor stays
+  responsive. Imports started meanwhile are queued.
+* Packages are saved in one batch at the end, unless *Keep packages dirty* is
+  set.
 
 ## Notes
 
 * **Compression codecs.** On first load Prism downloads the Oodle and zlib-ng
-  codecs into the app data folder. They are needed for most compressed UE4.27+
-  and UE5 games.
-  * The prebuilt Oodle download is Windows-only. On macOS, games that use Oodle
-    show a "Codec warning" in the status bar until a native Oodle library is
-    available.
-  * Files that use other compression formats still work.
-* **Mappings.** Unversioned UE5 games need a `.usmap` mappings file, which you
-  set under Profiles → General.
+  codecs into its data folder. Most compressed UE 4.27+ and UE 5 games need
+  them. The prebuilt Oodle library is Windows-only, so on macOS games that use
+  Oodle show a codec warning.
+* **Mappings.** Unversioned UE 5 games need a `.usmap` mappings file, set under
+  Profiles → General. Refraction also uses it to find parent classes and to
+  rebuild game-only structs.
+* **Dependency advisory.** CUE4Parse depends on SixLabors.ImageSharp 3.1.12,
+  which has published security advisories. Prism only decodes images from game
+  files you choose to load.
 
 ## Logo
 
 The mark is a faceted prism: one beam enters the left face and leaves the right
-face as three diverging rays. It is generated from code, so both variants stay
-pixel-identical apart from color:
+face as three diverging rays. It is generated from code:
 
 ```bash
 cargo run --release --manifest-path tools/logo/Cargo.toml
 ```
 
-Output in `assets/logo/`:
+The output goes to `assets/logo/`:
 
-* `prism-dark.svg` (OLED dark: black tile, white mark) is Prism's app icon. It
-  is also embedded as `prism.ico` (Windows) and `prism.iconset` (macOS).
-* `prism-light.svg` (light: white tile, black mark) is reserved for Refraction,
-  the Unreal Editor plugin.
-* `prism-mark-*.svg` hold the mark alone on a transparent background.
-* `png/` holds rasterized sizes from 32 to 1024 px.
+* `prism-dark.svg` is Prism's app icon (also `prism.ico` and `prism.iconset`).
+* `prism-light.svg` is Refraction's icon.
+* `prism-mark-*.svg` hold the mark on a transparent background.
+* `png/` holds sizes from 32 to 1024 px.
 
 ## Discord Rich Presence
 
-Prism can show the loaded profile and what you are doing as your Discord
-activity. While you use the app, it shows the light logo. After 10 minutes
-without input, it switches to the dark logo with the status "Idle". It switches
-back as soon as you return.
+Prism can show the loaded profile and what you're doing as your Discord
+activity. After 10 minutes without input it switches to *Idle*. You can turn it
+off, or hide the profile name, under Settings → Discord.
 
-Presence uses Prism's built-in Discord application (`DISCORD_APP_ID` in
-`app/src/rpc.rs`), so users set nothing up. Its Art Assets are `prism_light`
-(active) and `prism_dark` (idle), uploaded from `assets/logo/png/prism-*-1024.png`.
-The application id is public, so shipping it in the binary is safe. Never ship
-the application's client secret or a bot token. Presence can be turned off, or
-the profile name hidden, under Settings → Discord.
-
-Presence runs on a background thread and reconnects automatically if Discord
-starts after Prism or restarts.
+It uses Prism's own Discord application, whose id is public and lives in
+`app/src/rpc.rs`. Never add the application's client secret or a bot token to
+the repository.
