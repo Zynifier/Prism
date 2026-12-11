@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::bridge::Bridge;
+use crate::game::GameContext;
 use crate::config::data_dir;
 use crate::jobs::{ExportJob, JobHandle, JobState};
 
@@ -56,6 +57,7 @@ struct State {
     bridge: Option<Arc<Bridge>>,
     settings: RwLock<Value>,
     loaded: AtomicBool,
+    game: RwLock<Option<Arc<GameContext>>>,
     queue: Mutex<VecDeque<QueuedJob>>,
     queue_cv: Condvar,
     jobs: Mutex<HashMap<u64, JobHandle>>,
@@ -109,6 +111,7 @@ impl Server {
             bridge,
             settings: RwLock::new(Value::Null),
             loaded: AtomicBool::new(false),
+            game: RwLock::new(None),
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),
             jobs: Mutex::new(HashMap::new()),
@@ -142,8 +145,18 @@ impl Server {
         *self.state.settings.write().unwrap() = settings;
     }
 
-    pub fn set_loaded(&self, loaded: bool) {
-        self.state.loaded.store(loaded, Ordering::Relaxed);
+    /// The loaded game, or none. Requests are refused while nothing is loaded.
+    pub fn set_game(&self, game: Option<Arc<GameContext>>) {
+        let mut current = self.state.game.write().unwrap();
+        let same = match (&*current, &game) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.state.loaded.store(game.is_some(), Ordering::Relaxed);
+            *current = game;
+        }
     }
 
     /// The connected editor, if it polled recently.
@@ -360,8 +373,8 @@ fn route(state: &State, req: &Request) -> Response {
                 return Response::error(409, "No profile is loaded in Prism");
             }
             let Ok(body) = std::str::from_utf8(&req.body) else { return Response::error(400, "Body is not UTF-8") };
-            // A package's editor companion arrives beside its cooked exports; merge it here.
-            match bridge.request(body).and_then(crate::companion::merge_frame) {
+            let Some(game) = state.game.read().unwrap().clone() else { return Response::error(409, "No profile is loaded in Prism") };
+            match answer(&game, bridge, body) {
                 Ok(frame) => Response::bytes(frame),
                 Err(e) => Response::error(500, &e),
             }
@@ -397,6 +410,20 @@ fn route(state: &State, req: &Request) -> Response {
 }
 
 /// Progress body: `{ id, total, done, current, failed: [[path, error]], finished, error }`.
+/// One importer request. What needs no package parsing is answered from Prism's own index and
+/// mappings; the rest goes to the bridge, with a package's editor companion merged in here.
+fn answer(game: &GameContext, bridge: &Bridge, body: &str) -> Result<Vec<u8>, String> {
+    let req: Value = serde_json::from_str(body).map_err(|e| format!("Invalid request: {e}"))?;
+    let header = match req["op"].as_str().unwrap_or("") {
+        "folder" => game.folder(&req),
+        "class" => game.class_chain(&req),
+        "schema" => game.schema(&req),
+        "resolve" => game.resolve(&req, |file| crate::export::package_refs(game, bridge, file)),
+        _ => return bridge.request(body).and_then(crate::companion::merge_frame),
+    };
+    Ok(crate::game::header_frame(&header))
+}
+
 fn apply_progress(state: &State, v: &Value) {
     let Some(id) = v.get("id").and_then(Value::as_u64) else { return };
     let Some(handle) = state.jobs.lock().unwrap().get(&id).cloned() else { return };
@@ -474,7 +501,8 @@ mod tests {
         let state = State {
             token: "t".into(),
             bridge: None,
-            settings: RwLock::new(json!({ "profile": "P" })),
+            settings: RwLock::new(Value::Null),
+            game: RwLock::new(None),
             loaded: AtomicBool::new(false),
             queue: Mutex::new(VecDeque::new()),
             queue_cv: Condvar::new(),

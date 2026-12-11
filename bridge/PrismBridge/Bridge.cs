@@ -71,12 +71,6 @@ public static unsafe partial class Bridge
         throw new FileNotFoundException($"Asset not found: {path}");
     }
 
-    private static readonly JsonSerializerSettings JsonSettings = new()
-    {
-        Formatting = Formatting.Indented,
-        ReferenceLoopHandling = ReferenceLoopHandling.Ignore,
-    };
-
     // ------------------------------------------------------------------ exports
 
     [UnmanagedCallersOnly(EntryPoint = "prism_free")]
@@ -101,38 +95,27 @@ public static unsafe partial class Bridge
         return Utf8Out(string.Join('\n', ue.Concat(games)));
     }
 
-    /// Initializes Oodle and zlib-ng. Downloads the libraries into `dataDir` when missing.
+    /// Initializes Oodle and zlib-ng from libraries Prism already downloaded.
+    /// `pathsJson`: { "oodle": "..." | null, "zlib": "..." | null }.
     /// Returns 0 when both are ready; on partial failure the message lists what is missing,
     /// but the bridge stays usable for games that do not need the failed codec.
     [UnmanagedCallersOnly(EntryPoint = "prism_init_natives")]
-    public static int InitNatives(byte* dataDirPtr)
+    public static int InitNatives(byte* pathsPtr)
     {
-        var dataDir = Utf8In(dataDirPtr);
         var problems = new List<string>();
         try
         {
-            Directory.CreateDirectory(dataDir);
-
-            var oodlePath = Path.Combine(dataDir, OodleHelper.OodleFileName);
-            try
+            var paths = JObject.Parse(Utf8In(pathsPtr));
+            if (paths.Value<string>("oodle") is { Length: > 0 } oodle)
             {
-                if (!File.Exists(oodlePath))
-                {
-                    using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(2) };
-                    OodleHelper.DownloadOodleDllFromOodleUEAsync(http, oodlePath, CancellationToken.None).GetAwaiter().GetResult();
-                }
-                OodleHelper.Initialize(oodlePath);
+                try { OodleHelper.Initialize(oodle); }
+                catch (Exception e) { problems.Add($"Oodle: {e.Message}"); }
             }
-            catch (Exception e) { problems.Add($"Oodle: {e.Message}"); }
-
-            var zlibPath = Path.Combine(dataDir, ZlibHelper.DllName);
-            try
+            if (paths.Value<string>("zlib") is { Length: > 0 } zlib)
             {
-                if (!File.Exists(zlibPath))
-                    ZlibHelper.DownloadDll(zlibPath, "https://github.com/NotOfficer/Zlib-ng.NET/releases/download/1.0.0/zlib-ng2.dll");
-                ZlibHelper.Initialize(zlibPath);
+                try { ZlibHelper.Initialize(zlib); }
+                catch (Exception e) { problems.Add($"zlib-ng: {e.Message}"); }
             }
-            catch (Exception e) { problems.Add($"zlib-ng: {e.Message}"); }
         }
         catch (Exception e) { return Fail(e); }
 
@@ -229,6 +212,7 @@ public static unsafe partial class Bridge
                     ["unloadedVfs"] = provider.UnloadedVfs.Count,
                     ["requiredKeys"] = new JArray(provider.RequiredKeys.Select(k => k.ToString())),
                     ["projectName"] = provider.ProjectName,
+                    ["virtualPaths"] = JObject.FromObject(provider.VirtualPaths),
                     ["editorMappings"] = _editorMappings is not null,
                 };
                 return Utf8Out(summary.ToString(Formatting.None));
@@ -257,10 +241,13 @@ public static unsafe partial class Bridge
         {
             var provider = Provider;
             var sb = new StringBuilder(provider.Files.Count * 96);
-            foreach (var file in provider.Files.Values)
+            // A file in several containers is listed once, as the provider resolves it (patches win).
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in provider.Files.Values)
             {
                 // Only entries that live inside a pak / IoStore container.
-                if (file is not VfsEntry) continue;
+                if (entry is not VfsEntry || !seen.Add(entry.Path)) continue;
+                var file = provider.TryGetGameFile(entry.Path, out var resolved) ? resolved : entry;
                 sb.Append(file.Path).Append('\t').Append(file.Size).Append('\n');
             }
             return Utf8Out(sb.ToString());
@@ -312,83 +299,7 @@ public static unsafe partial class Bridge
                 info["exports"] = exports;
                 info["mainType"] = main ?? (exports.Count > 0 ? (string?)exports[0]["type"] : null);
             }
-            else
-            {
-                info["mainType"] = DescribeRawType(file.Extension);
-            }
             return Utf8Out(info.ToString(Formatting.None));
-        }
-        catch (Exception e) { return FailPtr(e); }
-    }
-
-    /// Full JSON dump of every export in a package (FModel-compatible shape).
-    /// Non-package files are returned as a small descriptor with text content when it is text.
-    [UnmanagedCallersOnly(EntryPoint = "prism_asset_json")]
-    public static byte* AssetJson(byte* pathPtr)
-    {
-        try
-        {
-            return Utf8Out(BuildJson(ResolveFile(Utf8In(pathPtr))));
-        }
-        catch (Exception e) { return FailPtr(e); }
-    }
-
-    /// Exports one asset to disk. `requestJson`:
-    /// { "path": "...", "outDir": "...", "targetPath": "Game/Redirected/Path",
-    ///   "writeRaw": true, "writeJson": true, "includeReferences": false }
-    /// Returns { files: [written paths], references: [package paths] }.
-    [UnmanagedCallersOnly(EntryPoint = "prism_export")]
-    public static byte* Export(byte* requestPtr)
-    {
-        try
-        {
-            var req = JObject.Parse(Utf8In(requestPtr));
-            var path = (string?)req["path"] ?? throw new ArgumentException("path is required.");
-            var outDir = (string?)req["outDir"] ?? throw new ArgumentException("outDir is required.");
-            var target = ((string?)req["targetPath"])?.Trim('/') ;
-            var writeRaw = (bool?)req["writeRaw"] ?? true;
-            var writeJson = (bool?)req["writeJson"] ?? true;
-            var includeRefs = (bool?)req["includeReferences"] ?? false;
-
-            var file = ResolveFile(path);
-            var relBase = string.IsNullOrEmpty(target) ? file.PathWithoutExtension : target;
-            var written = new JArray();
-
-            if (writeRaw)
-            {
-                if (file.IsUePackage && Provider.TrySavePackage(file, out var parts))
-                {
-                    foreach (var (partPath, bytes) in parts)
-                    {
-                        var ext = Path.GetExtension(partPath);
-                        var dest = SafeJoin(outDir, "raw", relBase + ext);
-                        WriteFile(dest, bytes);
-                        written.Add(dest);
-                    }
-                }
-                else
-                {
-                    var dest = SafeJoin(outDir, "raw", relBase + "." + file.Extension);
-                    WriteFile(dest, file.Read());
-                    written.Add(dest);
-                }
-            }
-
-            if (writeJson)
-            {
-                var dest = SafeJoin(outDir, "json", relBase + ".json");
-                WriteFile(dest, Encoding.UTF8.GetBytes(BuildJson(file)));
-                written.Add(dest);
-            }
-
-            var refs = new JArray();
-            if (includeRefs && file.IsUePackage)
-            {
-                foreach (var r in Provider.ScanForPackageRefs(file))
-                    refs.Add(r.Path);
-            }
-
-            return Utf8Out(new JObject { ["files"] = written, ["references"] = refs }.ToString(Formatting.None));
         }
         catch (Exception e) { return FailPtr(e); }
     }
@@ -404,61 +315,5 @@ public static unsafe partial class Bridge
         if (package is IoPackage io && io.HasOptionalSegment)
             return exports.Take(Math.Max(0, package.ExportMapLength - io.OptionalSegmentExportCount));
         return exports;
-    }
-
-    private static string BuildJson(GameFile file)
-    {
-        if (file.IsUePackage)
-        {
-            var package = Provider.LoadPackage(file);
-            return JsonConvert.SerializeObject(RuntimeExports(package), JsonSettings);
-        }
-
-        var descriptor = new JObject
-        {
-            ["Path"] = file.Path,
-            ["Size"] = file.Size,
-            ["Type"] = DescribeRawType(file.Extension),
-        };
-        if (IsTextExtension(file.Extension) && file.Size < 8 * 1024 * 1024)
-            descriptor["Content"] = Encoding.UTF8.GetString(file.Read());
-        return descriptor.ToString(Formatting.Indented);
-    }
-
-    private static bool IsTextExtension(string ext) => ext.ToLowerInvariant() switch
-    {
-        "ini" or "txt" or "json" or "xml" or "csv" or "uplugin" or "uproject" or "locmeta" or "po" or "lua" or "md" => true,
-        _ => false,
-    };
-
-    private static string DescribeRawType(string ext) => ext.ToLowerInvariant() switch
-    {
-        "umap" => "World",
-        "uasset" => "Package",
-        "ubulk" or "uptnl" or "uexp" => "Package Payload",
-        "locres" => "Localization",
-        "ini" => "Config",
-        "bin" => "Binary",
-        "ushaderbytecode" => "Shader Library",
-        "wem" or "bnk" => "Wwise Audio",
-        "png" or "jpg" or "bmp" or "ico" => "Image",
-        "ttf" or "otf" or "ufont" => "Font",
-        "" => "File",
-        var e => e.ToUpperInvariant(),
-    };
-
-    private static string SafeJoin(string root, string sub, string relative)
-    {
-        var baseDir = Path.GetFullPath(Path.Combine(root, sub));
-        var full = Path.GetFullPath(Path.Combine(baseDir, relative.TrimStart('/', '\\')));
-        if (!full.StartsWith(baseDir, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException($"Refusing to write outside export directory: {relative}");
-        return full;
-    }
-
-    private static void WriteFile(string dest, byte[] data)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        File.WriteAllBytes(dest, data);
     }
 }

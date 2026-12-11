@@ -30,6 +30,8 @@ pub struct Dir {
 pub struct FileIndex {
     buf: String,
     lower: String,
+    /// File ids ordered by lowercase path, for exact lookups.
+    by_path: Vec<u32>,
     pub files: Vec<FileEntry>,
     pub dirs: Vec<Dir>,
     pub total_size: u64,
@@ -69,7 +71,12 @@ impl FileIndex {
         }
 
         let lower = buf.to_ascii_lowercase();
-        let mut index = Self { buf, lower, files, dirs, total_size };
+        let mut by_path: Vec<u32> = (0..files.len() as u32).collect();
+        by_path.sort_unstable_by(|&a, &b| {
+            let (ea, eb) = (&files[a as usize], &files[b as usize]);
+            lower[ea.start as usize..(ea.start + ea.len) as usize].cmp(&lower[eb.start as usize..(eb.start + eb.len) as usize])
+        });
+        let mut index = Self { buf, lower, by_path, files, dirs, total_size };
         index.sort_and_count();
         index
     }
@@ -131,6 +138,24 @@ impl FileIndex {
     pub fn extension(&self, id: u32) -> &str {
         let name = self.name(id);
         name.rfind('.').map(|i| &name[i + 1..]).unwrap_or("")
+    }
+
+    fn lower_path(&self, id: u32) -> &str {
+        let e = &self.files[id as usize];
+        &self.lower[e.start as usize..(e.start + e.len) as usize]
+    }
+
+    /// A file by its full path, ignoring case.
+    pub fn find_file(&self, path: &str) -> Option<u32> {
+        let wanted = path.to_ascii_lowercase();
+        self.by_path.binary_search_by(|&id| self.lower_path(id).cmp(&wanted)).ok().map(|i| self.by_path[i])
+    }
+
+    /// Files whose path starts with `prefix`, ignoring case, in path order.
+    pub fn files_with_prefix(&self, prefix: &str) -> impl Iterator<Item = u32> + '_ {
+        let wanted = prefix.to_ascii_lowercase();
+        let start = self.by_path.partition_point(|&id| self.lower_path(id) < wanted.as_str());
+        self.by_path[start..].iter().copied().take_while(move |&id| self.lower_path(id).starts_with(wanted.as_str()))
     }
 
     /// Finds a directory by its full path.
@@ -207,5 +232,7 @@ mod tests {
         assert_eq!(idx.dirs[g as usize].total_files, 3);
         assert_eq!(idx.search("sub UMAP", 10).0.len(), 1);
         assert_eq!(idx.total_size, 18);
+        assert_eq!(idx.find_file("g/content/A.UASSET").map(|f| idx.name(f)), Some("A.uasset"));
+        assert_eq!(idx.files_with_prefix("G/CONTENT/").count(), 3);
     }
 }

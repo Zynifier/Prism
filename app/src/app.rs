@@ -30,6 +30,7 @@ pub struct Game {
     pub name: String,
     pub version: String,
     pub index: Arc<FileIndex>,
+    pub context: Arc<crate::game::GameContext>,
     pub summary: Value,
     pub seconds: f32,
 }
@@ -224,7 +225,7 @@ impl PrismApp {
     /// Keeps the Refraction server in step with the loaded game and settings.
     fn sync_server(&mut self, ctx: &egui::Context) {
         let Some(server) = &self.server else { return };
-        server.set_loaded(self.game.is_some());
+        server.set_game(self.game.as_ref().map(|g| g.context.clone()));
         let settings = self.import_settings();
         if self.server_settings.as_ref() != Some(&settings) {
             server.set_settings(settings.clone());
@@ -264,6 +265,7 @@ impl PrismApp {
             paths,
             assets: self.cfg.assets.clone(),
             redirects: self.cfg.redirects.for_profile(&game.name),
+            game: game.context.clone(),
         };
         if let Some(job) = self.worker.export(request) {
             self.jobs.push(job);
@@ -279,7 +281,8 @@ impl PrismApp {
         }
         let id = self.next_viewer;
         self.next_viewer += 1;
-        self.worker.asset_json(id, path.clone());
+        let Some(game) = &self.game else { return };
+        self.worker.asset_json(id, game.context.clone(), path.clone());
         self.viewers.push(JsonViewer::new(id, path));
     }
 
@@ -316,6 +319,7 @@ impl PrismApp {
                                 name: loading.name.clone(),
                                 version,
                                 index: game.index,
+                                context: game.game,
                                 summary: game.summary,
                                 seconds: game.seconds,
                             });

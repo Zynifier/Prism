@@ -29,7 +29,8 @@ assets and folders.
    the same progress.
 
 If no editor is connected, Export to UE writes the raw packages and their JSON
-to the export folder instead.
+to the export folder instead. The JSON has the editor companion merged in, the
+same export list Refraction would get.
 
 ## What gets imported
 
@@ -210,8 +211,10 @@ paths). Prism must be running with a profile loaded.
 ## Repository layout
 
 ```
-app/          Rust + egui desktop app: UI, file index, settings, import server
-bridge/       C# bridge over CUE4Parse, compiled with NativeAOT into prism_bridge
+app/          Rust + egui desktop app: UI, file index, mappings, editor mappings,
+              companion merge, dependency resolution, export, import server
+bridge/       C# bridge over CUE4Parse (parsing and decoding only), compiled
+              with NativeAOT into prism_bridge
   IlFix/      Patches CUE4Parse before AOT compilation (see below)
 refraction/   Refraction, the Unreal Editor plugin (C++)
 tools/logo/   Generates the logo files in assets/logo
@@ -229,7 +232,15 @@ build.sh      macOS / Linux build
 * The Rust app loads the library and calls it over a small C ABI.
 * Requests are JSON. Replies are `PRB1` frames: a JSON header followed by
   binary data such as pixels, vertices, animation keys or PCM.
-* The bridge decodes everything, so the editor only creates objects.
+* The bridge only parses and decodes: package exports, raw package parts,
+  file bytes, a package's references, and decoded textures, meshes,
+  animations and audio. The editor only creates objects.
+* Everything else is Rust. Prism answers folder listings from its own file
+  index, class chains and struct layouts from its own `.usmap` reader
+  (`app/src/game.rs`), walks dependencies itself over the bridge's
+  `package_refs` reply, merges editor companions (`app/src/companion.rs`),
+  writes exports to disk (`app/src/export.rs`) and downloads the codecs
+  (`app/src/codecs.rs`).
 
 #### IlFix
 
@@ -245,6 +256,8 @@ next to its config, `refraction.json`, with the port and a random token.
 * Refraction sends that token with every request. Requests from browsers are
   refused.
 * One `resolve` call returns the whole dependency closure in import order.
+  Prism walks it depth first, dependencies before dependents, and survives
+  reference cycles.
 * Package replies that carry an editor companion are merged in Rust
   (`app/src/companion.rs`) before they are returned, so Refraction only ever
   sees one export list.
@@ -265,9 +278,10 @@ next to its config, `refraction.json`, with the port and a random token.
 ## Notes
 
 * **Compression codecs.** On first load Prism downloads the Oodle and zlib-ng
-  codecs into its data folder. Most compressed UE 4.27+ and UE 5 games need
-  them. The prebuilt Oodle library is Windows-only, so on macOS games that use
-  Oodle show a codec warning.
+  codecs into its data folder and hands them to the bridge. Most compressed
+  UE 4.27+ and UE 5 games need them. Prebuilt libraries exist for Windows
+  (both) and Linux (Oodle) only, so on macOS games that use Oodle show a codec
+  warning.
 * **Mappings.** Unversioned UE 5 games need a `.usmap` mappings file, set under
   Profiles → General. Refraction also uses it to find parent classes and to
   rebuild game-only structs.

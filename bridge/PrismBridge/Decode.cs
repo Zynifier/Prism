@@ -64,10 +64,8 @@ public static unsafe partial class Bridge
             var frame = op switch
             {
                 "package" => PackageJson(req),
-                "resolve" => Resolve(req),
-                "folder" => Folder(req),
-                "class" => ClassChain(req),
-                "schema" => Schema(req),
+                "package_refs" => PackageRefs(req),
+                "package_parts" => PackageParts(req),
                 "texture" => Texture(req),
                 "static_mesh" => StaticMesh(req),
                 "skeletal_mesh" => SkeletalMesh(req),
@@ -208,100 +206,28 @@ public static unsafe partial class Bridge
         return frame;
     }
 
-    /// Dependency closure of the requested packages in import order
-    /// (dependencies before dependents). `depth` limits how far references are
-    /// followed; 0 returns only the requested packages.
-    private static Frame Resolve(JObject req)
+    /// What a package references, for Prism's resolver: package names from its imports and
+    /// soft references, or file paths when the package cannot be parsed.
+    private static Frame PackageRefs(JObject req)
     {
-        var roots = req["paths"]?.Values<string>().Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? [];
-        var depth = (int?)req["depth"] ?? 0;
-        var skip = req["skipPrefixes"]?.Values<string>().Where(s => !string.IsNullOrEmpty(s)).Select(s => s!).ToArray() ?? [];
-
-        var order = new List<GameFile>();
-        var state = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase); // false = visiting, true = done
-        var missing = new JArray();
-
-        bool Skipped(string p) => skip.Any(s => p.StartsWith(s, StringComparison.OrdinalIgnoreCase));
-
-        // Iterative DFS so deep chains cannot overflow the stack.
-        foreach (var root in roots)
-        {
-            GameFile rootFile;
-            try { rootFile = PackageFile(root!); }
-            catch (FileNotFoundException) { missing.Add(root); continue; }
-
-            var stack = new Stack<(GameFile File, int Level, IEnumerator<GameFile>? Refs)>();
-            if (state.ContainsKey(rootFile.PathWithoutExtension)) continue;
-            state[rootFile.PathWithoutExtension] = false;
-            stack.Push((rootFile, 0, null));
-
-            while (stack.Count > 0)
-            {
-                var (file, level, refs) = stack.Pop();
-                if (refs is null && level < depth)
-                {
-                    List<GameFile> list;
-                    list = PackageReferences(file);
-                    refs = list.GetEnumerator();
-                }
-
-                var pushed = false;
-                while (refs is not null && refs.MoveNext())
-                {
-                    var dep = refs.Current;
-                    var key = dep.PathWithoutExtension;
-                    if (state.ContainsKey(key) || Skipped(key)) continue;
-                    if (!dep.IsUePackage) continue;
-                    state[key] = false;
-                    stack.Push((file, level, refs));
-                    stack.Push((dep, level + 1, null));
-                    pushed = true;
-                    break;
-                }
-                if (pushed) continue;
-
-                state[file.PathWithoutExtension] = true;
-                order.Add(file);
-            }
-        }
-
-        var packages = new JArray();
-        foreach (var f in order)
-        {
-            packages.Add(new JObject
-            {
-                ["path"] = f.PathWithoutExtension,
-                ["isMap"] = f.Extension.Equals("umap", StringComparison.OrdinalIgnoreCase),
-                ["size"] = f.Size,
-            });
-        }
-        var frame = new Frame();
-        frame.Header["packages"] = packages;
-        frame.Header["missing"] = missing;
-        return frame;
-    }
-
-    /// Packages a package imports from, read from its import map (legacy
-    /// packages) or imported package list (IoStore). Script packages are left out.
-    private static List<GameFile> PackageReferences(GameFile file)
-    {
-        var result = new List<GameFile>();
-        List<string> names;
+        var file = PackageFile(ReqPath(req));
+        var names = new JArray();
+        var paths = new JArray();
         try
         {
             var package = Provider.LoadPackage(file);
-            names = package switch
+            IEnumerable<string> imports = package switch
             {
                 CUE4Parse.UE4.Assets.Package legacy => legacy.ImportMap
                     .Where(i => i.ClassName.Text == "Package")
-                    .Select(i => i.ObjectName.Text).ToList(),
+                    .Select(i => i.ObjectName.Text),
                 CUE4Parse.UE4.Assets.IoPackage io => io.ImportedPackages.Value
                     .Where(p => p is not null)
-                    .Select(p => p!.Name).ToList(),
+                    .Select(p => p!.Name),
                 _ => [],
             };
-            // Soft references (asset pointers, soft class paths) are only names:
-            // every mounted package path in the name map is one.
+            foreach (var name in imports) names.Add(name);
+            // Soft references (asset pointers, soft class paths) are only names in the name map.
             var self = package.Name;
             foreach (var entry in package.NameMap)
             {
@@ -314,122 +240,12 @@ public static unsafe partial class Bridge
         }
         catch (Exception)
         {
-            try { return Provider.ScanForPackageRefs(file).ToList(); }
-            catch (Exception) { return result; }
-        }
-
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in names)
-        {
-            if (string.IsNullOrEmpty(name) || name.StartsWith("/Script/", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!seen.Add(name)) continue;
-            string fixedPath;
-            try { fixedPath = Provider.FixPath(name); }
-            catch (Exception) { continue; }
-            try { result.Add(PackageFile(fixedPath)); }
-            catch (FileNotFoundException) { }
-        }
-        return result;
-    }
-
-    /// Every package below a folder: { packages: [{ path, isMap }] }.
-    private static Frame Folder(JObject req)
-    {
-        var folder = ReqPath(req).Trim();
-        if (folder.StartsWith('/'))
-        {
-            // Unreal path ("/Game/X"): let CUE4Parse map the mount point.
-            var probe = Provider.FixPath(folder.TrimEnd('/') + "/__prism__");
-            var at = probe.IndexOf("__prism__", StringComparison.OrdinalIgnoreCase);
-            folder = at > 0 ? probe[..at] : folder.Trim('/') + "/";
-        }
-        else folder = folder.Trim('/') + "/";
-        var recursive = (bool?)req["recursive"] ?? true;
-        var list = new JArray();
-        foreach (var file in Provider.Files.Values)
-        {
-            if (file is not VfsEntry || !file.IsUePackage) continue;
-            if (!file.Extension.Equals("uasset", StringComparison.OrdinalIgnoreCase) &&
-                !file.Extension.Equals("umap", StringComparison.OrdinalIgnoreCase)) continue;
-            var p = file.PathWithoutExtension;
-            if (!p.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!recursive && p.IndexOf('/', folder.Length) >= 0) continue;
-            list.Add(new JObject { ["path"] = p, ["isMap"] = file.Extension.Equals("umap", StringComparison.OrdinalIgnoreCase) });
+            try { foreach (var f in Provider.ScanForPackageRefs(file)) paths.Add(f.Path); }
+            catch (Exception) { }
         }
         var frame = new Frame();
-        frame.Header["packages"] = list;
-        return frame;
-    }
-
-    /// Super chain of a native class from the loaded mappings, nearest first.
-    /// Empty when the game has no mappings or the class is unknown.
-    private static Frame ClassChain(JObject req)
-    {
-        var name = (string?)req["name"] ?? throw new ArgumentException("name is required.");
-        var chain = new JArray();
-        var types = Provider.MappingsForGame?.Types;
-        if (types is not null)
-        {
-            var seen = new HashSet<string>();
-            var current = name;
-            while (types.TryGetValue(current, out var s) && seen.Add(current))
-            {
-                var super = s.SuperType;
-                if (string.IsNullOrEmpty(super)) break;
-                chain.Add(super);
-                current = super;
-            }
-        }
-        var frame = new Frame();
-        frame.Header["name"] = name;
-        frame.Header["supers"] = chain;
-        return frame;
-    }
-
-    /// Layouts of native structs and enums from the loaded mappings, for types the
-    /// editor does not have: the requested structs plus every struct and enum they
-    /// use, transitively. Supers are flattened in; property order is the mappings'.
-    private static Frame Schema(JObject req)
-    {
-        var structs = new JObject();
-        var enums = new JObject();
-        var mappings = Provider.MappingsForGame;
-        if (mappings is not null)
-        {
-            var pending = new Queue<string>(((JArray?)req["structs"] ?? new JArray()).Select(t => (string)t!));
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            JObject TypeJson(CUE4Parse.MappingsProvider.PropertyType t)
-            {
-                var o = new JObject { ["t"] = t.Type };
-                if (!string.IsNullOrEmpty(t.StructType)) { o["s"] = t.StructType; pending.Enqueue(t.StructType); }
-                if (!string.IsNullOrEmpty(t.EnumName))
-                {
-                    o["e"] = t.EnumName;
-                    if (!enums.ContainsKey(t.EnumName) && mappings.Enums.TryGetValue(t.EnumName, out var values))
-                        enums[t.EnumName] = new JArray(values.OrderBy(v => v.Key).Select(v => new JArray(v.Value, v.Key)));
-                }
-                if (t.InnerType is not null) o["i"] = TypeJson(t.InnerType);
-                if (t.ValueType is not null) o["v"] = TypeJson(t.ValueType);
-                return o;
-            }
-
-            while (pending.Count > 0)
-            {
-                var name = pending.Dequeue();
-                if (!seen.Add(name) || !mappings.Types.TryGetValue(name, out var type)) continue;
-                var props = new JArray();
-                var chain = new List<CUE4Parse.MappingsProvider.Struct>();
-                for (var s = type; s is not null && chain.Count < 64; s = s.Super.Value) chain.Insert(0, s);
-                foreach (var s in chain)
-                    foreach (var p in s.Properties.Values.OrderBy(p => p.Index))
-                        props.Add(new JObject { ["name"] = p.Name, ["dim"] = p.ArraySize ?? 1, ["type"] = TypeJson(p.MappingType) });
-                structs[name] = new JObject { ["super"] = type.SuperType, ["props"] = props };
-            }
-        }
-        var frame = new Frame();
-        frame.Header["structs"] = structs;
-        frame.Header["enums"] = enums;
+        frame.Header["names"] = names;
+        frame.Header["paths"] = paths;
         return frame;
     }
 
@@ -440,7 +256,31 @@ public static unsafe partial class Bridge
         if (!Provider.TryGetGameFile(path, out var file)) throw new FileNotFoundException($"File not found: {path}");
         var frame = new Frame();
         frame.Header["path"] = file.Path;
-        frame.Header["data"] = new JArray(frame.Write(file.Read()), (int)file.Size);
+        frame.Header["data"] = new JArray(frame.Write(file.Read()), frame.Length);
+        return frame;
+    }
+
+    /// A package as it would be saved to disk: one range per part (.uasset, .uexp, .ubulk, ...).
+    /// No parts when the package cannot be rebuilt; Prism then falls back to the file's bytes.
+    private static Frame PackageParts(JObject req)
+    {
+        var file = PackageFile(ReqPath(req));
+        var frame = new Frame();
+        var parts = new JArray();
+        if (Provider.TrySavePackage(file, out var saved))
+        {
+            foreach (var (partPath, bytes) in saved)
+            {
+                var at = frame.Write(bytes);
+                // Everything after the package's name, so "X.o.uasset" stays apart from "X.uasset".
+                var ext = partPath.StartsWith(file.PathWithoutExtension, StringComparison.OrdinalIgnoreCase)
+                    ? partPath[file.PathWithoutExtension.Length..]
+                    : Path.GetExtension(partPath);
+                parts.Add(new JObject { ["ext"] = ext, ["range"] = new JArray(at, frame.Length) });
+            }
+        }
+        frame.Header["path"] = file.Path;
+        frame.Header["parts"] = parts;
         return frame;
     }
 

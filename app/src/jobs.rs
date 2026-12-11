@@ -34,12 +34,22 @@ fn prepare_editor_mappings(profile: &Profile, stage: &dyn Fn(&str)) -> Result<Op
 }
 
 fn natives(bridge: &Bridge) -> &'static Result<Option<String>, String> {
-    NATIVES.get_or_init(|| bridge.init_natives(&data_dir().join("natives")))
+    NATIVES.get_or_init(|| {
+        let codecs = crate::codecs::prepare(&data_dir().join("natives"));
+        let mut problems = codecs.problems;
+        match bridge.init_natives(codecs.oodle.as_deref(), codecs.zlib.as_deref()) {
+            Ok(None) => {}
+            Ok(Some(warning)) => problems.push(warning),
+            Err(e) => return Err(e),
+        }
+        Ok((!problems.is_empty()).then(|| problems.join("; ")))
+    })
 }
 
 pub struct LoadedGame {
     pub summary: Value,
     pub index: Arc<FileIndex>,
+    pub game: Arc<crate::game::GameContext>,
     pub seconds: f32,
 }
 
@@ -115,7 +125,13 @@ impl Worker {
                 stage("Indexing files");
                 let listing = b.list_files()?;
                 let index = Arc::new(FileIndex::build(listing));
-                Ok(LoadedGame { summary, index, seconds: started.elapsed().as_secs_f32() })
+                stage("Reading mappings");
+                let mappings = match profile.mappings_path.trim() {
+                    "" => None,
+                    path => Some(Arc::new(crate::usmap::Mappings::load(Path::new(path))?)),
+                };
+                let game = Arc::new(crate::game::GameContext::new(index.clone(), &summary, mappings));
+                Ok(LoadedGame { summary, index, game, seconds: started.elapsed().as_secs_f32() })
             });
             send(Msg::Loaded { generation, result });
         });
@@ -126,11 +142,20 @@ impl Worker {
     }
 
     pub fn asset_info(&self, generation: u64, file: u32, path: String) {
-        self.spawn(move |b, send| send(Msg::Info { generation, file, result: b.asset_info(&path) }));
+        self.spawn(move |b, send| {
+            let result = b.asset_info(&path).map(|mut info| {
+                if info["mainType"].is_null() {
+                    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+                    info["mainType"] = json!(crate::export::describe_type(ext));
+                }
+                info
+            });
+            send(Msg::Info { generation, file, result })
+        });
     }
 
-    pub fn asset_json(&self, viewer: u64, path: String) {
-        self.spawn(move |b, send| send(Msg::Json { viewer, result: b.asset_json(&path) }));
+    pub fn asset_json(&self, viewer: u64, game: Arc<crate::game::GameContext>, path: String) {
+        self.spawn(move |b, send| send(Msg::Json { viewer, result: crate::export::asset_json(&game, b, &path) }));
     }
 
     pub fn search(&self, generation: u64, index: Arc<FileIndex>, query: String) {
@@ -177,6 +202,7 @@ pub struct ExportRequest {
     pub paths: Vec<String>,
     pub assets: AssetSettings,
     pub redirects: Redirects,
+    pub game: Arc<crate::game::GameContext>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -294,34 +320,18 @@ fn run_export(bridge: &Bridge, req: &ExportRequest, job: &JobHandle, ctx: &egui:
         if exists && !generic.overwrite_existing {
             entry["skipped"] = json!("exists");
         } else {
-            let request = json!({
-                "path": path,
-                "outDir": out_dir.to_string_lossy(),
-                "targetPath": rel,
-                "writeRaw": true,
-                "writeJson": true,
-                "includeReferences": generic.import_references,
-            });
-            match bridge.export(&request.to_string()) {
-                Ok(result) => {
-                    let files: Vec<String> = result["files"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| relative_to(s, &out_dir)).collect())
-                        .unwrap_or_default();
-                    let refs: Vec<String> = result["references"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_owned).collect())
-                        .unwrap_or_default();
+            match crate::export::export_one(&req.game, bridge, &path, &out_dir, rel, generic.import_references) {
+                Ok(exported) => {
                     let mut j = job.lock().unwrap();
-                    j.files_written += files.len();
-                    for r in &refs {
+                    j.files_written += exported.files.len();
+                    for r in &exported.references {
                         if seen.insert(r.to_ascii_lowercase()) {
                             queue.push_back((r.clone(), depth + 1));
                             j.total += 1;
                         }
                     }
-                    entry["files"] = json!(files);
-                    entry["references"] = json!(refs);
+                    entry["files"] = json!(exported.files);
+                    entry["references"] = json!(exported.references);
                 }
                 Err(e) => {
                     entry["error"] = json!(e);
@@ -361,13 +371,6 @@ fn run_export(bridge: &Bridge, req: &ExportRequest, job: &JobHandle, ctx: &egui:
 
 fn now_millis() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-}
-
-fn relative_to(file: &str, root: &Path) -> String {
-    Path::new(file)
-        .strip_prefix(root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| file.replace('\\', "/"))
 }
 
 pub fn open_in_file_manager(path: &Path) {

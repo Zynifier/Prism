@@ -4,6 +4,7 @@
 
 mod app;
 mod bridge;
+mod codecs;
 mod companion;
 mod config;
 mod index;
@@ -14,6 +15,8 @@ mod theme;
 mod ui;
 mod usmap;
 mod editor_mappings;
+mod export;
+mod game;
 
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()

@@ -29,8 +29,6 @@ pub struct Bridge {
     unload: FnVoid,
     list_files: FnStr,
     asset_info: FnStrArg,
-    asset_json: FnStrArg,
-    export: FnStrArg,
     request: FnRequest,
     free_buf: FnFreeBuf,
 }
@@ -99,8 +97,6 @@ impl Bridge {
             let unload = sym!("prism_unload", FnVoid);
             let list_files = sym!("prism_list_files", FnStr);
             let asset_info = sym!("prism_asset_info", FnStrArg);
-            let asset_json = sym!("prism_asset_json", FnStrArg);
-            let export = sym!("prism_export", FnStrArg);
             let request = sym!("prism_request", FnRequest);
             let free_buf = sym!("prism_free_buf", FnFreeBuf);
             Ok(Self {
@@ -114,8 +110,6 @@ impl Bridge {
                 unload,
                 list_files,
                 asset_info,
-                asset_json,
-                export,
                 request,
                 free_buf,
             })
@@ -161,9 +155,14 @@ impl Bridge {
             .unwrap_or_default()
     }
 
-    /// Ok(None) = all codecs ready; Ok(Some(msg)) = partially ready (warning).
-    pub fn init_natives(&self, dir: &Path) -> BridgeResult<Option<String>> {
-        let c = CString::new(dir.to_string_lossy().as_bytes()).map_err(|_| "Invalid path".to_string())?;
+    /// Hands the downloaded codec libraries to CUE4Parse.
+    /// Ok(None) = all given codecs ready; Ok(Some(msg)) = some failed to load (warning).
+    pub fn init_natives(&self, oodle: Option<&Path>, zlib: Option<&Path>) -> BridgeResult<Option<String>> {
+        let paths = serde_json::json!({
+            "oodle": oodle.map(|p| p.to_string_lossy().into_owned()),
+            "zlib": zlib.map(|p| p.to_string_lossy().into_owned()),
+        });
+        let c = CString::new(paths.to_string()).map_err(|_| "Invalid path".to_string())?;
         match unsafe { (self.init_natives)(c.as_ptr()) } {
             0 => Ok(None),
             2 => Ok(Some(self.error())),
@@ -190,14 +189,6 @@ impl Bridge {
         serde_json::from_str(&s).map_err(|e| e.to_string())
     }
 
-    pub fn asset_json(&self, path: &str) -> BridgeResult<String> {
-        self.call_str(self.asset_json, path)
-    }
-
-    pub fn export(&self, request_json: &str) -> BridgeResult<serde_json::Value> {
-        let s = self.call_str(self.export, request_json)?;
-        serde_json::from_str(&s).map_err(|e| e.to_string())
-    }
 }
 
 impl Bridge {

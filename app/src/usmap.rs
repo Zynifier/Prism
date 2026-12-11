@@ -44,7 +44,6 @@ pub const TYPE_NAMES: &[&str] = &[
     "VerseFunctionProperty",
 ];
 
-#[allow(dead_code)] // used by the class/schema answers
 pub fn type_name(code: u8) -> &'static str {
     TYPE_NAMES.get(code as usize).copied().unwrap_or("Unknown")
 }
@@ -445,7 +444,6 @@ impl Mappings {
     }
 
     /// The schema and every parent it names, nearest first.
-    #[allow(dead_code)] // used by the class/schema answers
     pub fn super_chain(&self, name: &str) -> Vec<&Schema> {
         let mut chain = Vec::new();
         let mut current = self.schemas.get(name);
