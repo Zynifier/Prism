@@ -52,7 +52,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
 | Cascade particle systems, vector fields | Modules, including the distributions that cooking strips, and field data |
 | Fonts and font faces | Font data and settings |
-| Maps | World, level, actors and components, filtered by the Levels settings; actor labels, foliage, instanced mesh instances and their custom data, and vertex colors painted on placed meshes |
+| Maps | World, level, actors and components, filtered by the Levels settings; actor labels, foliage, instanced mesh instances and their custom data, vertex colors painted on placed meshes, and brush and volume shapes (rebuilt from their collision) |
 
 Anything else, such as data assets, curves, physical materials and behavior
 trees, comes through the property importer.

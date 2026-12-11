@@ -69,7 +69,7 @@ public static unsafe partial class Bridge
         var first = Math.Max(0, package.ExportMapLength - io.OptionalSegmentExportCount);
         var exports = new List<UObject>();
         var failed = new JObject();
-        var heard = new List<(string Type, string Name, bool InProperties)>();
+        var heard = new List<(string Type, string Name, bool InProperties, string Error)>();
         var previous = FailureSink.Current;
         FailureSink.Current = heard;
         try
@@ -116,9 +116,9 @@ public static unsafe partial class Bridge
     }
 
     /// Hears CUE4Parse's "Could not read X named Y correctly" for whichever read is listening on this thread.
-    private sealed class FailureSink : ILogEventSink
+    internal sealed class FailureSink : ILogEventSink
     {
-        [ThreadStatic] public static List<(string Type, string Name, bool InProperties)>? Current;
+        [ThreadStatic] public static List<(string Type, string Name, bool InProperties, string Error)>? Current;
         private static bool _installed;
         private static readonly object InstallLock = new();
 
@@ -135,12 +135,16 @@ public static unsafe partial class Bridge
         public void Emit(LogEvent logEvent)
         {
             if (Current is not { } heard || logEvent.Level < LogEventLevel.Error) return;
-            if (!logEvent.MessageTemplate.Text.StartsWith("Could not read {0} named {1} correctly", StringComparison.Ordinal)) return;
+            if (!logEvent.MessageTemplate.Text.StartsWith("Could not read {0} named {1} correctly", StringComparison.Ordinal))
+            {
+                heard.Add(("", "", false, logEvent.RenderMessage() + (logEvent.Exception is { } other ? ": " + other.Message : "")));
+                return;
+            }
             if (!logEvent.Properties.TryGetValue("0", out var type) || type is not ScalarValue { Value: string typeName }) return;
             var name = logEvent.Properties.TryGetValue("1", out var n) && n is ScalarValue { Value: string s } ? s : "";
             // Properties are read by UObject.DeserializeProperties*; a failure under them has one on its stack.
             var inProperties = logEvent.Exception?.ToString().Contains("DeserializeProperties", StringComparison.Ordinal) == true;
-            heard.Add((typeName, name, inProperties));
+            heard.Add((typeName, name, inProperties, logEvent.Exception?.Message ?? ""));
         }
     }
 }

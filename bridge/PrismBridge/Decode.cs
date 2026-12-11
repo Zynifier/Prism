@@ -467,7 +467,14 @@ public static unsafe partial class Bridge
     /// six are [offset, bytes] into the blob.
     private static Frame StaticMesh(JObject req)
     {
-        var mesh = LoadExport<UStaticMesh>(req);
+        FailureSink.EnsureInstalled();
+        var heard = new List<(string Type, string Name, bool InProperties, string Error)>();
+        var previous = FailureSink.Current;
+        FailureSink.Current = heard;
+        UStaticMesh mesh;
+        try { mesh = LoadExport<UStaticMesh>(req); }
+        finally { FailureSink.Current = previous; }
+        var readError = string.Join(" | ", heard.Where(h => h.Name == mesh.Name || h.Name == "").Select(h => h.Error));
         var nanite = ((string?)req["nanite"]) switch
         {
             "only" => ENaniteMeshFormat.NaniteOnly,
@@ -476,7 +483,7 @@ public static unsafe partial class Bridge
             _ => ENaniteMeshFormat.NaniteFirst,
         };
         if (!MeshConverter.TryConvert(mesh, out var dto, Quality(req), nanite, null) || dto is null)
-            throw new InvalidDataException($"{mesh.Name} has no readable geometry.");
+            throw new InvalidDataException($"{mesh.Name} has no readable geometry ({MeshState(mesh)}{(string.IsNullOrEmpty(readError) ? "" : "; read failed: " + readError)}).");
 
         var frame = new Frame();
         frame.Header["name"] = mesh.Name;
@@ -487,6 +494,18 @@ public static unsafe partial class Bridge
                 i => lod.Vertices[i].Tangent, i => lod.Vertices[i].Uv, null));
         frame.Header["lods"] = lods;
         return frame;
+    }
+
+    /// Why a static mesh gave no geometry, for the failure message.
+    private static string MeshState(UStaticMesh mesh)
+    {
+        var owner = mesh.Owner;
+        var flags = owner is null ? "no package" : string.Join(", ",
+            new[] { EPackageFlags.PKG_Cooked, EPackageFlags.PKG_FilterEditorOnly, EPackageFlags.PKG_UnversionedProperties }
+                .Where(owner.HasFlags).Select(f => f.ToString()));
+        var render = mesh.RenderData is null ? "no render data"
+            : $"{mesh.RenderData.LODs?.Length ?? 0} LOD(s), {mesh.RenderData.LODs?.Count(l => !l.SkipLod) ?? 0} with vertices";
+        return $"{render}; cooked {mesh.bCooked}; package {flags}";
     }
 
     /// Like StaticMesh, plus the reference skeleton, per-vertex influences and
