@@ -103,6 +103,12 @@ public:
 	/** Whether the session creates the export at ChildIndex inside this object. False leaves it to this builder. */
 	virtual bool AcceptSubobject(FBuildContext& Ctx, int32 ChildIndex) { return true; }
 
+	/**
+	 * The class to create for the export at ChildIndex inside this object when this engine has
+	 * no class for it (or only an abstract one). Null leaves it out of the import.
+	 */
+	virtual UClass* SubstituteClass(FBuildContext& Ctx, int32 ChildIndex) { return nullptr; }
+
 	/** True when Finish does the rebuild, so the session skips PostEditChange. */
 	virtual bool HandlesPostEdit() const { return false; }
 };

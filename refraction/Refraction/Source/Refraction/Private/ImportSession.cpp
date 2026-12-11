@@ -477,6 +477,13 @@ bool FImportSession::CreateSlot(FPackageImport& Pkg, int32 Index)
 		return false;
 	}
 	Slot.Class = ResolveClass(Slot.Json.GetString(TEXT("Class")), &Pkg, Slot.Json, Slot.bIsDefaultObject ? INDEX_NONE : Index);
+	if (!Slot.bIsDefaultObject && (!Slot.Class || Slot.Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated))
+		&& Pkg.Slots.IsValidIndex(Slot.OuterIndex) && Pkg.Slots[Slot.OuterIndex].Builder)
+	{
+		// A class this engine lacks: the owner may know something that stands in for it.
+		FBuildContext OuterCtx{ *this, Pkg, Slot.OuterIndex };
+		if (UClass* Substitute = Pkg.Slots[Slot.OuterIndex].Builder->SubstituteClass(OuterCtx, Index)) Slot.Class = Substitute;
+	}
 	if (!Slot.Class)
 	{
 		// Defaults of a class that is not rebuilt (level script) have nothing to apply to.

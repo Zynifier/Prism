@@ -46,7 +46,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Skeletal meshes, skeletons, physics assets | Reference skeleton, skin weights, morph targets, bodies and constraints, and which bodies don't collide |
 | Animation sequences, montages, composites, blend spaces | Bone tracks and curves (additives rebuilt on their base pose), notifies, sections, slots, samples |
 | Sound waves, sound cues | PCM audio (Bink, Opus, Vorbis, ADPCM and RAD are decoded with the editor's own decoders), cue graphs |
-| Materials, material functions, instances, parameter collections | Full graph when editor data is present; otherwise a graph of every parameter wired to its output |
+| Materials, material functions, instances, parameter collections | Full graph when editor data is present, with function calls refreshed from the functions they call and a marked reroute for any node this engine has no class for; otherwise a graph of every cached parameter wired to its output. Instances keep their Nanite override material and texture streaming data |
 | Blueprints, widget and animation blueprints | Parent class, variables, components, function signatures, class defaults |
 | Data tables, curve tables, string tables, user-defined structs and enums | Rows, curves, entries, members and defaults |
 | Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
