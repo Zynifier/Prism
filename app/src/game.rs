@@ -60,10 +60,11 @@ pub fn parse_frame(frame: &[u8]) -> Option<(Value, &[u8])> {
     Some((serde_json::from_slice(frame.get(8..end)?).ok()?, frame.get(end..)?))
 }
 
-/// The blob bytes a header's `[start, end]` range names.
+/// The blob bytes a header's `[offset, length]` range names.
 pub fn frame_range<'a>(header: &Value, blob: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let r = header.get(key)?.as_array()?;
-    blob.get(r.first()?.as_u64()? as usize..r.get(1)?.as_u64()? as usize)
+    let start = r.first()?.as_u64()? as usize;
+    blob.get(start..start.checked_add(r.get(1)?.as_u64()? as usize)?)
 }
 
 impl GameContext {

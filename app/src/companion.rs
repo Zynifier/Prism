@@ -309,9 +309,8 @@ pub fn merge_frame(frame: Vec<u8>) -> Result<Vec<u8>, String> {
     }
     let blob = &frame[header_end..];
     let range = |key: &str| -> Result<&[u8], String> {
-        let r = header.get(key).and_then(Value::as_array).ok_or_else(|| format!("frame has no {key}"))?;
-        let (start, end) = (r[0].as_u64().unwrap_or(0) as usize, r[1].as_u64().unwrap_or(0) as usize);
-        blob.get(start..end).ok_or_else(|| format!("frame range {key} out of bounds"))
+        header.get(key).ok_or_else(|| format!("frame has no {key}"))?;
+        crate::game::frame_range(&header, blob, key).ok_or_else(|| format!("frame range {key} out of bounds"))
     };
     let mut cooked: Vec<Value> = serde_json::from_slice(range("json")?).map_err(|e| e.to_string())?;
     let editor: Vec<Value> = serde_json::from_slice(range("companion")?).map_err(|e| e.to_string())?;
@@ -460,7 +459,7 @@ mod tests {
         let editor = serde_json::to_vec(&json!([{ "Type": "A", "Name": "A", "Properties": { "Y": 2 } }])).unwrap();
         let mut blob = cooked.clone();
         blob.extend(&editor);
-        let header = json!({ "path": "p", "packageName": PKG, "json": [0, cooked.len()], "companion": [cooked.len(), blob.len()], "companionFailed": {} });
+        let header = json!({ "path": "p", "packageName": PKG, "json": [0, cooked.len()], "companion": [cooked.len(), editor.len()], "companionFailed": {} });
         let hb = serde_json::to_vec(&header).unwrap();
         let mut frame = b"PRB1".to_vec();
         frame.extend((hb.len() as u32).to_le_bytes());

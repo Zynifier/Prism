@@ -43,7 +43,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 |---|---|
 | Textures (2D, cube, array, volume, light profile) | Source pixels from every mip and slice; HDR stays float |
 | Static meshes | LODs, UV channels, colors, sections, materials, sockets, collision |
-| Skeletal meshes, skeletons, physics assets | Reference skeleton, skin weights, morph targets, bodies and constraints |
+| Skeletal meshes, skeletons, physics assets | Reference skeleton, skin weights, morph targets, bodies and constraints, and which bodies don't collide |
 | Animation sequences, montages, composites, blend spaces | Bone tracks and curves (additives rebuilt on their base pose), notifies, sections, slots, samples |
 | Sound waves, sound cues | PCM audio (Bink, Opus, Vorbis, ADPCM and RAD are decoded with the editor's own decoders), cue graphs |
 | Materials, material functions, instances, parameter collections | Full graph when editor data is present; otherwise a graph of every parameter wired to its output |
@@ -52,7 +52,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
 | Cascade particle systems, vector fields | Modules, including the distributions that cooking strips, and field data |
 | Fonts and font faces | Font data and settings |
-| Maps | World, level, actors and components, filtered by the Levels settings |
+| Maps | World, level, actors and components, filtered by the Levels settings; actor labels, foliage, instanced mesh instances and their custom data, and vertex colors painted on placed meshes |
 
 Anything else, such as data assets, curves, physical materials and behavior
 trees, comes through the property importer.
@@ -111,6 +111,10 @@ The Home page shows which source was used.
   * Blueprint event graphs and animation graphs are not rebuilt yet.
 * **Meshes without geometry.** A static mesh Prism cannot decode is reported as
   failed and saved with a placeholder box, so loading it later doesn't assert.
+* **Painted vertex colors.** Colors painted on a placed mesh are moved onto the
+  rebuilt mesh by vertex position when the map loads. When the game's mesh
+  itself could not be decoded there are no positions to match against, and the
+  editor drops the colors if the vertex counts differ.
 * **CUE4Parse format support.** Assets CUE4Parse cannot read are reported as
   failed:
   * static and skeletal meshes from very old engines (UE 4.16);

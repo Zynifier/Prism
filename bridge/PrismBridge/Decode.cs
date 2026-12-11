@@ -16,6 +16,7 @@ using System.Text;
 using CUE4Parse.FileProvider.Objects;
 using CUE4Parse.UE4.VirtualFileSystem;
 using CUE4Parse.UE4.Assets.Exports;
+using CUE4Parse.UE4.Assets.Exports.Component.StaticMesh;
 using CUE4Parse.UE4.Assets.Exports.Animation;
 using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.Sound;
@@ -74,6 +75,7 @@ public static unsafe partial class Bridge
                 "audio" => Audio(req),
                 "vector_field" => VectorField(req),
                 "file" => RawFile(req),
+                "vertex_colors" => VertexColors(req),
                 _ => throw new ArgumentException($"Unknown op: {op}"),
             };
             return frame.Finish(outLength);
@@ -196,11 +198,11 @@ public static unsafe partial class Bridge
         var frame = new Frame();
         frame.Header["path"] = file.PathWithoutExtension;
         frame.Header["isMap"] = file.Extension.Equals("umap", StringComparison.OrdinalIgnoreCase);
-        frame.Header["json"] = new JArray(frame.Write(Encoding.UTF8.GetBytes(json)), frame.Length);
+        frame.Header["json"] = Bytes(frame, Encoding.UTF8.GetBytes(json));
         if ((bool?)req["companion"] != false && ReadCompanion(package) is { } companion)
         {
             frame.Header["packageName"] = package.Name;
-            frame.Header["companion"] = new JArray(frame.Write(Encoding.UTF8.GetBytes(companion.Json)), frame.Length);
+            frame.Header["companion"] = Bytes(frame, Encoding.UTF8.GetBytes(companion.Json));
             frame.Header["companionFailed"] = companion.Failed;
         }
         return frame;
@@ -256,7 +258,7 @@ public static unsafe partial class Bridge
         if (!Provider.TryGetGameFile(path, out var file)) throw new FileNotFoundException($"File not found: {path}");
         var frame = new Frame();
         frame.Header["path"] = file.Path;
-        frame.Header["data"] = new JArray(frame.Write(file.Read()), frame.Length);
+        frame.Header["data"] = Bytes(frame, file.Read());
         return frame;
     }
 
@@ -271,17 +273,96 @@ public static unsafe partial class Bridge
         {
             foreach (var (partPath, bytes) in saved)
             {
-                var at = frame.Write(bytes);
                 // Everything after the package's name, so "X.o.uasset" stays apart from "X.uasset".
                 var ext = partPath.StartsWith(file.PathWithoutExtension, StringComparison.OrdinalIgnoreCase)
                     ? partPath[file.PathWithoutExtension.Length..]
                     : Path.GetExtension(partPath);
-                parts.Add(new JObject { ["ext"] = ext, ["range"] = new JArray(at, frame.Length) });
+                parts.Add(new JObject { ["ext"] = ext, ["range"] = Bytes(frame, bytes) });
             }
         }
         frame.Header["path"] = file.Path;
         frame.Header["parts"] = parts;
         return frame;
+    }
+
+    /// Vertex colors painted on one placed static mesh component (`index` is its export), per
+    /// LOD, as B,G,R,A bytes. A LOD also carries the cooked mesh's positions and normals there,
+    /// so the editor can move the colors onto its rebuilt mesh when the vertex order differs.
+    private static Frame VertexColors(JObject req)
+    {
+        var file = PackageFile(ReqPath(req));
+        var package = Provider.LoadPackage(file);
+        var index = (int?)req["index"] ?? throw new ArgumentException("index is required.");
+        if (index < 0 || index >= package.ExportMapLength) throw new ArgumentOutOfRangeException(nameof(req), $"No export {index} in {file.Path}.");
+        var component = package.ExportsLazy[index].Value as UStaticMeshComponent
+                        ?? throw new InvalidDataException($"Export {index} of {file.Path} is not a static mesh component.");
+        var frame = new Frame();
+        var mesh = ComponentMesh(component, out var meshError);
+        if (mesh is not null) frame.Header["mesh"] = mesh.GetPathName();
+        else if (meshError is not null) frame.Header["meshError"] = meshError;
+
+        var lods = new JArray();
+        var count = component.LODData?.Length ?? 0;
+        for (var i = 0; i < count; i++)
+        {
+            var lod = new JObject { ["lod"] = i };
+            var colors = component.LODData![i].OverrideVertexColors?.Data;
+            if (colors is { Length: > 0 })
+            {
+                lod["colors"] = Span(frame, colors);
+                var resources = mesh?.RenderData?.LODs is { } all && i < all.Length ? all[i] : null;
+                var verts = resources?.PositionVertexBuffer?.Verts;
+                lod["meshVertices"] = verts?.Length ?? 0;
+                if (verts is { Length: > 0 } && verts.Length == colors.Length)
+                {
+                    var positions = new float[verts.Length * 3];
+                    for (var v = 0; v < verts.Length; v++)
+                    {
+                        positions[v * 3] = (float)verts[v].X;
+                        positions[v * 3 + 1] = (float)verts[v].Y;
+                        positions[v * 3 + 2] = (float)verts[v].Z;
+                    }
+                    lod["positions"] = Span(frame, positions);
+                    var tangents = resources!.VertexBuffer?.UV;
+                    if (tangents is { Length: > 0 } && tangents.Length == verts.Length)
+                    {
+                        var normals = new float[verts.Length * 3];
+                        for (var v = 0; v < verts.Length; v++)
+                        {
+                            var n = tangents[v].Normal[^1];
+                            normals[v * 3] = n.X;
+                            normals[v * 3 + 1] = n.Y;
+                            normals[v * 3 + 2] = n.Z;
+                        }
+                        lod["normals"] = Span(frame, normals);
+                    }
+                }
+            }
+            lods.Add(lod);
+        }
+        frame.Header["lods"] = lods;
+        return frame;
+    }
+
+    /// The mesh a component shows: its own, or the one its template (a Blueprint's component) sets.
+    private static UStaticMesh? ComponentMesh(UStaticMeshComponent component, out string? error)
+    {
+        error = null;
+        UObject? current = component;
+        for (var depth = 0; depth < 8 && current is UStaticMeshComponent c; depth++)
+        {
+            try
+            {
+                if (c.GetLoadedStaticMesh() is { } mesh) return mesh;
+                current = c.Template?.Load();
+            }
+            catch (Exception e)
+            {
+                error = e.Message;
+                return null;
+            }
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------ textures
@@ -504,6 +585,9 @@ public static unsafe partial class Bridge
         }
         return arr;
     }
+
+    /// Writes bytes into the frame and returns their `[offset, length]` range.
+    private static JArray Bytes(Frame frame, byte[] data) => new(frame.Write(data), data.Length);
 
     private static JArray Span<T>(Frame frame, T[] data) where T : unmanaged
     {

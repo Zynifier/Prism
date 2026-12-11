@@ -595,6 +595,7 @@ bool FImportSession::ImportPackage(FPackageImport& Pkg)
 		FExportSlot& Slot = Pkg.Slots[I];
 		if (!Slot.Object) return;
 		if (FRJ Props = Slot.Json.Get(TEXT("Properties"))) ApplyProperties(Slot.Object, Props, &Pkg, Slot.Builder);
+		ApplyRootFields(Slot.Object, Slot.Json, &Pkg);
 	};
 	auto Build = [&](int32 I) -> bool
 	{
@@ -652,6 +653,23 @@ bool FImportSession::ImportPackage(FPackageImport& Pkg)
 	Pkg.Package->MarkPackageDirty();
 	TouchedPackages.AddUnique(Pkg.Package);
 	return bOk;
+}
+
+void FImportSession::ApplyRootFields(UObject* Object, FRJ Export, FPackageImport* Pkg)
+{
+	// Properties CUE4Parse writes beside "Properties" rather than in it, because the
+	// class reads them itself. Each is applied when the object's class has it.
+	static const TCHAR* const Fields[] = { TEXT("ActorLabel") };
+	extern void RefractionApplyValue(FImportSession& Session, FPackageImport* Pkg, FProperty* Prop, void* Value, FRJ Json, UObject* Owner);
+	for (const TCHAR* Field : Fields)
+	{
+		const FRJ Value = Export.Get(Field);
+		if (!Value) continue;
+		if (FProperty* Prop = Object->GetClass()->FindPropertyByName(Field))
+		{
+			RefractionApplyValue(*this, Pkg, Prop, Prop->ContainerPtrToValuePtr<void>(Object), Value, Object);
+		}
+	}
 }
 
 void FImportSession::ApplyProperties(UObject* Object, FRJ Props, FPackageImport* Pkg, FRefractionBuilder* Builder)

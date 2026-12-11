@@ -636,6 +636,18 @@ namespace
 		{
 			UPhysicsAsset* Asset = Cast<UPhysicsAsset>(Ctx.Object());
 			if (!Asset) return;
+			// Which body pairs do not collide is native data, written beside the properties.
+			const FRJ Table = Ctx.Json().Get(TEXT("CollisionDisableTable"));
+			if (Table.IsArray())
+			{
+				Asset->CollisionDisableTable.Reset();
+				for (int32 I = 0; I < Table.Num(); ++I)
+				{
+					const FRJ Indices = Table[I].Get(TEXT("Key")).Get(TEXT("Indices"));
+					if (Indices.Num() < 2) continue;
+					Asset->CollisionDisableTable.Add(FRigidBodyIndexPair((int32)Indices[0].AsInt(), (int32)Indices[1].AsInt()), Table[I].GetBool(TEXT("Value")));
+				}
+			}
 			Asset->UpdateBodySetupIndexMap();
 			Asset->UpdateBoundsBodiesArray();
 			Asset->RefreshPhysicsAssetChange();

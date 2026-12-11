@@ -70,6 +70,30 @@ namespace RefractionUtil
 	/** "Name_12_0123ABCD..." -> "Name" (and the variable GUID); other names unchanged. */
 	FString StripGuidSuffix(const FString& Name, FGuid* OutGuid = nullptr);
 
+	inline FVector JsonVector(FRJ V, double Default = 0.0)
+	{
+		return FVector(V.GetDouble(TEXT("X"), Default), V.GetDouble(TEXT("Y"), Default), V.GetDouble(TEXT("Z"), Default));
+	}
+
+	/** An FTransform as CUE4Parse writes it: Rotation, Translation, Scale3D. */
+	inline FTransform JsonTransform(FRJ T)
+	{
+		const FRJ R = T.Get(TEXT("Rotation"));
+		FQuat Rotation(R.GetDouble(TEXT("X")), R.GetDouble(TEXT("Y")), R.GetDouble(TEXT("Z")), R.GetDouble(TEXT("W"), 1.0));
+		Rotation.Normalize();
+		return FTransform(Rotation, JsonVector(T.Get(TEXT("Translation"))), JsonVector(T.Get(TEXT("Scale3D")), 1.0));
+	}
+
+	/** The instance transforms of an instanced mesh component export ("PerInstanceSMData"). */
+	inline TArray<FTransform> InstanceTransforms(FRJ ComponentJson)
+	{
+		TArray<FTransform> Out;
+		const FRJ Instances = ComponentJson.Get(TEXT("PerInstanceSMData"));
+		Out.Reserve(Instances.Num());
+		for (int32 I = 0; I < Instances.Num(); ++I) Out.Add(JsonTransform(Instances[I].Get(TEXT("TransformData"))));
+		return Out;
+	}
+
 	inline FVector3f Vec3(TArrayView<const float> F, int32 I) { return FVector3f(F[I * 3], F[I * 3 + 1], F[I * 3 + 2]); }
 	inline FVector4f Vec4(TArrayView<const float> F, int32 I) { return FVector4f(F[I * 4], F[I * 4 + 1], F[I * 4 + 2], F[I * 4 + 3]); }
 }

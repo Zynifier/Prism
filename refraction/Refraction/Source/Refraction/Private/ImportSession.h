@@ -204,6 +204,7 @@ public:
 
 	/** Runs the property applier on one object. */
 	void ApplyProperties(UObject* Object, FRJ Props, FPackageImport* Pkg, FRefractionBuilder* Builder);
+	void ApplyRootFields(UObject* Object, FRJ Export, FPackageImport* Pkg);
 
 	/** Fetches a payload synchronously (used when it was not prefetched). */
 	TSharedPtr<FPrismFrame> FetchPayload(const FString& SourcePath, const FString& ExportName, const TCHAR* Op, const FString& ExtraJson, FString& OutError) const;

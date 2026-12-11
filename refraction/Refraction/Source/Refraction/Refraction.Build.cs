@@ -17,7 +17,7 @@ public class Refraction : ModuleRules
 
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
-			"Core", "CoreUObject", "Engine", "UnrealEd", "Slate", "SlateCore", "InputCore",
+			"Core", "CoreUObject", "Engine", "UnrealEd", "Foliage", "Slate", "SlateCore", "InputCore",
 			"ToolMenus", "ContentBrowser", "ContentBrowserData", "AssetRegistry", "AssetTools", "EditorFramework",
 			"Sockets", "Networking", "Projects", "TargetPlatform",
 			"MeshDescription", "StaticMeshDescription", "SkeletalMeshDescription", "MeshUtilitiesCommon",
