@@ -47,7 +47,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Animation sequences, montages, composites, blend spaces | Bone tracks and curves (additives rebuilt on their base pose), notifies, sections, slots, samples |
 | Sound waves, sound cues | PCM audio (Bink, Opus, Vorbis, ADPCM and RAD are decoded with the editor's own decoders), cue graphs |
 | Materials, material functions, instances, parameter collections | Full graph when editor data is present, with function calls refreshed from the functions they call and a marked reroute for any node this engine has no class for; otherwise a graph of every cached parameter wired to its output. Instances keep their Nanite override material and texture streaming data |
-| Blueprints, widget and animation blueprints | Parent class, variables, components, function signatures, class defaults |
+| Blueprints, widget and animation blueprints | Parent class, variables, components, widget trees, class defaults, functions and event graphs rebuilt from the compiled script |
 | Data tables, curve tables, string tables, user-defined structs and enums | Rows, curves, entries, members and defaults |
 | Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
 | Cascade particle systems, vector fields | Modules, including the distributions that cooking strips, and field data |
@@ -108,7 +108,12 @@ The Home page shows which source was used.
   * Niagara scripts are imported without their module stacks, except on UEFN
     builds (see [Editor data on UEFN builds](#editor-data-on-uefn-builds)).
     Calls to modules the game doesn't ship are taken out so the rest compiles.
-  * Blueprint event graphs and animation graphs are not rebuilt yet.
+  * Blueprint event graphs and functions are rebuilt from the compiled script
+    (the **Logic** setting). Calls into game code the project lacks, and
+    nodes that then don't compile, are taken out; the import log lists what
+    was left out per Blueprint. Node layout is generated, comments and
+    reroutes are gone, and macros and collapsed graphs come back expanded.
+  * Animation blueprint anim graphs are not rebuilt yet.
 * **Meshes without geometry.** A static mesh Prism cannot decode is reported as
   failed and saved with a placeholder box, so loading it later doesn't assert.
 * **Painted vertex colors.** Colors painted on a placed mesh are moved onto the

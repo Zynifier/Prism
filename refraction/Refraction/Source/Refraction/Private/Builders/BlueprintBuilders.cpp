@@ -6,10 +6,11 @@
 // rebuilds everything the editor needs from that: parent class, interfaces,
 // member variables (types, flags, replication), event dispatchers, function and
 // event signatures, components with their templates, widget trees and
-// animations, then compiles and applies the class defaults. Compiled script
-// bytecode is not turned back into graph nodes.
+// animations, then compiles, rebuilds the graphs from the compiled script
+// (BytecodeGraphs.cpp) and applies the class defaults.
 
 #include "Builders/BuilderUtils.h"
+#include "Builders/BytecodeGraphs.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -212,13 +213,26 @@ namespace
 					if (S.Type == TEXT("WidgetTree") && bWidgets)
 					{
 						MapSubtree(Ctx, Child, WBP, WBP->WidgetTree);
+						// bIsVariable is editor-only; a cooked class still has a property for every
+						// widget that was a variable.
+						TSet<FString> ClassProperties;
+						for (const FRJ& P : PropertyList(Ctx, Ctx.Json())) ClassProperties.Add(P.GetString(TEXT("Name")));
 						for (int32 W = 0; W < Ctx.Package.Slots.Num(); ++W)
 						{
 							if (UWidget* Widget = Cast<UWidget>(Ctx.Package.Slots[W].Object); Widget && Widget->IsIn(WBP->WidgetTree))
 							{
 								Reserved.Add(Widget->GetName());
-								if (Ctx.Package.Slots[W].Json.Get(TEXT("Properties")).GetBool(TEXT("bIsVariable"))) Widget->bIsVariable = true;
+								if (Ctx.Package.Slots[W].Json.Get(TEXT("Properties")).GetBool(TEXT("bIsVariable")) || ClassProperties.Contains(Widget->GetName())) Widget->bIsVariable = true;
 							}
+						}
+						// The widget compiler throws away every widget it cannot reach from the root,
+						// and the variables below already compile: the tree's own references (root,
+						// panel slots, contents) go in now rather than with the other properties.
+						for (int32 W = 0; W < Ctx.Package.Slots.Num(); ++W)
+						{
+							FExportSlot& TreeSlot = Ctx.Package.Slots[W];
+							if (!TreeSlot.Object || (TreeSlot.Object != WBP->WidgetTree && !TreeSlot.Object->IsIn(WBP->WidgetTree))) continue;
+							if (FRJ Props = TreeSlot.Json.Get(TEXT("Properties"))) Ctx.Session.ApplyProperties(TreeSlot.Object, Props, &Ctx.Package, TreeSlot.Builder);
 						}
 					}
 					else if (S.Type == TEXT("WidgetAnimation"))
@@ -266,6 +280,15 @@ namespace
 			UBlueprint* BP = Class ? Cast<UBlueprint>(Class->ClassGeneratedBy) : nullptr;
 			if (!BP) return;
 			FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
+
+			// Logic: the compiled script turned back into graph nodes, now that the class has
+			// its own functions and components to call.
+			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
+			if (Settings.GetBool(TEXT("import_logic"), true) && Settings.GetBool(TEXT("import_functions"), true) && !Cast<UAnimBlueprint>(BP))
+			{
+				TArray<UEdGraphNode*> Created = RefractionGraphs::Rebuild(Ctx, BP);
+				if (Created.Num() > 0) RefractionGraphs::CompileAndPrune(Ctx, BP, Created);
+			}
 
 			// Class defaults: default subobjects first, then the defaults object itself.
 			UObject* CDO = BP->GeneratedClass ? BP->GeneratedClass->GetDefaultObject() : nullptr;
@@ -362,8 +385,18 @@ namespace
 			const FString FlagsText = F.GetString(TEXT("FunctionFlags"));
 			if (Name.StartsWith(TEXT("ExecuteUbergraph")) || Name.EndsWith(TEXT("__DelegateSignature")) || FlagsText.Contains(TEXT("FUNC_UbergraphFunction"))) return;
 			if (Name.StartsWith(TEXT("OnRep_")) == false && Name.StartsWith(TEXT("BndEvt__"))) return; // component bound events live with their components
-			const bool bEvent = FlagsText.Contains(TEXT("FUNC_Event"));
+			// Custom events are cooked as plain blueprint events; their script gives them away.
+			const bool bEvent = FlagsText.Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(F);
 			UFunction* Parent = BP->ParentClass ? BP->ParentClass->FindFunctionByName(FName(*Name)) : nullptr;
+			if (!Parent)
+			{
+				// Implemented interfaces: their functions already have graphs, their events get event nodes.
+				for (const FBPInterfaceDescription& I : BP->ImplementedInterfaces)
+				{
+					if (UFunction* Found = I.Interface ? I.Interface->FindFunctionByName(FName(*Name)) : nullptr) { Parent = Found; break; }
+				}
+				if (Parent && FindObject<UEdGraph>(BP, *Name)) return;
+			}
 
 			if (bEvent)
 			{
@@ -489,3 +522,4 @@ namespace
 }
 
 REFRACTION_BUILDER("BlueprintGeneratedClass", FBlueprintBuilder);
+
