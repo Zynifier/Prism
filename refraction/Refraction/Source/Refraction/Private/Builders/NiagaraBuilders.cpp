@@ -1,9 +1,11 @@
 // Niagara: systems, emitters and scripts come through the property applier,
-// with their cooked VM data and parameters. Script graphs are editor-only and
-// not in cooked games, yet the editor assumes every script has a graph source;
-// each system and emitter gets an empty one so the asset opens and its
-// settings, renderers and parameters can be edited. Emitters also get their
-// exposed version pointed at version data that exists.
+// with their cooked VM data and parameters. Script graphs are editor-only:
+// UEFN builds ship them in the editor companion, which Prism merges in, and
+// then the real sources, graphs, nodes and pins are rebuilt (pins in
+// GraphPins.cpp). Elsewhere the editor still assumes every script has a graph
+// source, so each system and emitter without one gets an empty one and the
+// asset opens with its settings, renderers and parameters editable. Emitters
+// also get their exposed version pointed at version data that exists.
 
 #include "Builders/BuilderUtils.h"
 #include "NiagaraEmitter.h"
@@ -11,6 +13,10 @@
 #include "NiagaraScript.h"
 #include "NiagaraScriptSourceBase.h"
 #include "NiagaraDataInterface.h"
+#include "NiagaraGraph.h"
+#include "NiagaraScriptSource.h"
+#include "NiagaraNodeFunctionCall.h"
+#include "NiagaraNodeOutput.h"
 
 namespace
 {
@@ -90,8 +96,21 @@ namespace
 		if (!Script) return;
 		const TArray<FNiagaraScriptDataInterfaceCompileInfo>& Compiled = Script->GetVMExecutableData().DataInterfaceInfo;
 		TArray<FNiagaraScriptDataInterfaceInfo>& Cached = Script->GetCachedDefaultDataInterfaces();
-		if (Cached.Num() == Compiled.Num()) return;
 		const TConstArrayView<FNiagaraScriptResolvedDataInterfaceInfo> Resolved = Script->GetResolvedDataInterfaces();
+		if (Cached.Num() == Compiled.Num())
+		{
+			// Editor data supplied them; an entry whose class this engine lacks still needs an object.
+			for (int32 I = 0; I < Cached.Num(); ++I)
+			{
+				if (Cached[I].DataInterface) continue;
+				if (Resolved.IsValidIndex(I) && Resolved[I].ResolvedDataInterface) { Cached[I].DataInterface = Resolved[I].ResolvedDataInterface; continue; }
+				if (UClass* Class = Compiled[I].Type.GetClass(); Class && Class->IsChildOf<UNiagaraDataInterface>() && !Class->HasAnyClassFlags(CLASS_Abstract))
+				{
+					Cached[I].DataInterface = NewObject<UNiagaraDataInterface>(Script, Class, NAME_None, RF_Transactional | RF_Public);
+				}
+			}
+			return;
+		}
 
 		Cached.Reset(Compiled.Num());
 		for (int32 I = 0; I < Compiled.Num(); ++I)
@@ -124,6 +143,110 @@ namespace
 		}
 	}
 
+	/**
+	 * Points a script's usage ID at an output its graph has. The compile hash is looked up by
+	 * usage and ID, so an ID naming no output compiles as a script with no graph behind it.
+	 */
+	void RestoreOutputUsage(FBuildContext& Ctx, UNiagaraScript* Script)
+	{
+		const UNiagaraScriptSource* Source = Script ? Cast<UNiagaraScriptSource>(Script->GetLatestSource()) : nullptr;
+		if (!Source || !Source->NodeGraph) return;
+
+		const FGuid UsageId = Script->GetUsageId();
+		const UNiagaraNodeOutput* Candidate = nullptr;
+		int32 Equivalent = 0;
+		bool bIdOnAnyOutput = false;
+		for (const UEdGraphNode* Node : Source->NodeGraph->Nodes)
+		{
+			const UNiagaraNodeOutput* Output = Cast<UNiagaraNodeOutput>(Node);
+			if (!Output) continue;
+			bIdOnAnyOutput |= Output->GetUsageId() == UsageId;
+			if (!Script->IsEquivalentUsage(Output->GetUsage())) continue;
+			if (Output->GetUsageId() == UsageId) return;
+			++Equivalent;
+			Candidate = Output;
+		}
+		if (Equivalent == 1)
+		{
+			Script->SetUsageId(Candidate->GetUsageId());
+		}
+		else if (Equivalent == 0 && UsageId.IsValid() && !bIdOnAnyOutput)
+		{
+			// A GPU compute script has no output of its own; the engine builds it under the empty ID.
+			Script->SetUsageId(FGuid());
+		}
+		else if (Equivalent > 1)
+		{
+			Ctx.Warn(FString::Printf(TEXT("%s names none of the %d outputs of its kind in its graph"), *Script->GetName(), Equivalent));
+		}
+	}
+
+	/** A call taken out of its graph, its parameter map passed straight on so what comes after it still runs. */
+	void TakeOutCall(UNiagaraNodeFunctionCall& Call)
+	{
+		UEdGraphPin* MapIn = nullptr;
+		UEdGraphPin* MapOut = nullptr;
+		for (UEdGraphPin* Pin : Call.Pins)
+		{
+			if (Pin && Call.IsParameterMapPin(Pin)) (Pin->Direction == EGPD_Input ? MapIn : MapOut) = Pin;
+		}
+		if (MapIn && MapOut && MapIn->LinkedTo.Num() == 1)
+		{
+			UEdGraphPin* From = MapIn->LinkedTo[0];
+			for (UEdGraphPin* To : TArray<UEdGraphPin*>(MapOut->LinkedTo))
+			{
+				MapOut->BreakLinkTo(To);
+				From->MakeLinkTo(To);
+			}
+		}
+		Call.BreakAllNodeLinks();
+		if (UEdGraph* Graph = Call.GetGraph()) Graph->RemoveNode(&Call);
+	}
+
+	class FNiagaraGraphBuilder : public FRefractionBuilder
+	{
+	public:
+		virtual void PostFinish(FBuildContext& Ctx) override
+		{
+			UNiagaraGraph* Graph = Cast<UNiagaraGraph>(Ctx.Object());
+			if (!Graph) return;
+			TidyGraphNodes(Ctx);
+
+			// A source whose reference to its graph did not come across still has the graph beneath it.
+			if (UNiagaraScriptSource* Source = Cast<UNiagaraScriptSource>(Graph->GetOuter()); Source && !Source->NodeGraph)
+			{
+				Source->NodeGraph = Graph;
+			}
+
+			TArray<FString> Remapped, Removed;
+			for (UEdGraphNode* Node : TArray<UEdGraphNode*>(Graph->Nodes))
+			{
+				UNiagaraNodeFunctionCall* Call = Cast<UNiagaraNodeFunctionCall>(Node);
+				if (!Call) continue;
+				// A revision the engine's copy of the module doesn't have: call the one it exposes.
+				if (UNiagaraScript* Script = Call->FunctionScript; Script && Call->SelectedScriptVersion.IsValid() && !Script->GetScriptData(Call->SelectedScriptVersion))
+				{
+					Call->SelectedScriptVersion = Script->GetExposedVersion().VersionGuid;
+					Remapped.AddUnique(Script->GetName());
+				}
+				// A call naming neither a script nor a data interface function fails the whole script.
+				if (Call->GetClass() == UNiagaraNodeFunctionCall::StaticClass() && !Call->FunctionScript && !Call->Signature.IsValid())
+				{
+					Removed.Add(Call->GetName());
+					TakeOutCall(*Call);
+				}
+			}
+			if (Remapped.Num() > 0)
+			{
+				Ctx.Warn(FString::Printf(TEXT("calls in %s asked for script revisions this engine doesn't have and use the exposed one: %s"), *Graph->GetName(), *FString::Join(Remapped, TEXT(", "))));
+			}
+			if (Removed.Num() > 0)
+			{
+				Ctx.Warn(FString::Printf(TEXT("calls in %s name no script that could be imported and were taken out so the rest compiles: %s"), *Graph->GetName(), *FString::Join(Removed, TEXT(", "))));
+			}
+		}
+	};
+
 	class FNiagaraScriptBuilder : public FRefractionBuilder
 	{
 	public:
@@ -137,6 +260,11 @@ namespace
 				UNiagaraScriptSourceBase* Source = nullptr;
 				EnsureScriptSource(Script, Source, Script);
 			}
+		}
+		virtual void PostFinish(FBuildContext& Ctx) override
+		{
+			UNiagaraScript* Script = Cast<UNiagaraScript>(Ctx.Object());
+			RestoreOutputUsage(Ctx, Script);
 		}
 		virtual bool HandlesPostEdit() const override { return true; }
 	};
@@ -187,3 +315,4 @@ namespace
 REFRACTION_BUILDER("NiagaraScript", FNiagaraScriptBuilder);
 REFRACTION_BUILDER("NiagaraEmitter", FNiagaraEmitterBuilder);
 REFRACTION_BUILDER("NiagaraSystem", FNiagaraSystemBuilder);
+REFRACTION_BUILDER("NiagaraGraph", FNiagaraGraphBuilder);

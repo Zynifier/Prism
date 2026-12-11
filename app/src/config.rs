@@ -57,6 +57,13 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Major and minor engine version of a `GAME_UE<major>_<minor>` version name.
+    pub fn engine_version(&self) -> Option<(u32, u32)> {
+        let rest = self.version.strip_prefix("GAME_UE")?;
+        let (major, minor) = rest.split_once('_')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    }
+
     pub fn bridge_config(&self) -> String {
         serde_json::json!({
             "gameDir": self.game_dir,

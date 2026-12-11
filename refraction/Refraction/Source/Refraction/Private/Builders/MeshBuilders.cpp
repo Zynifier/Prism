@@ -169,6 +169,60 @@ namespace
 
 	// ------------------------------------------------------------------ static mesh
 
+	/**
+	 * A box standing in for geometry Prism could not send. A static mesh without a source
+	 * model description asserts whenever the editor builds it, which loading the saved asset
+	 * does, so a failed mesh still gets something to build.
+	 */
+	void MakePlaceholderMesh(FBuildContext& Ctx, UStaticMesh* Mesh)
+	{
+		if (Mesh->GetNumSourceModels() > 0 && Mesh->IsMeshDescriptionValid(0)) return;
+		TArray<FStaticMaterial>& Materials = Mesh->GetStaticMaterials();
+		if (Materials.Num() == 0) Materials.Add(FStaticMaterial(nullptr, TEXT("Placeholder"), TEXT("Placeholder")));
+
+		Mesh->SetNumSourceModels(1);
+		FStaticMeshSourceModel& Source = Mesh->GetSourceModel(0);
+		Source.BuildSettings.bRecomputeNormals = true;
+		Source.BuildSettings.bRecomputeTangents = true;
+		Source.BuildSettings.bGenerateLightmapUVs = false;
+
+		FMeshDescription* MD = Mesh->CreateMeshDescription(0);
+		FStaticMeshAttributes A(*MD);
+		A.Register();
+		const FPolygonGroupID Group = MD->CreatePolygonGroup();
+		A.GetPolygonGroupMaterialSlotNames()[Group] = Materials[0].MaterialSlotName;
+
+		const float H = 50.f;
+		FVertexID Corners[8];
+		for (int32 I = 0; I < 8; ++I)
+		{
+			Corners[I] = MD->CreateVertex();
+			A.GetVertexPositions()[Corners[I]] = FVector3f(I & 1 ? H : -H, I & 2 ? H : -H, I & 4 ? H : -H);
+		}
+		// Each face counter-clockwise seen from outside.
+		static const int32 Faces[6][4] = { {0,2,3,1}, {4,5,7,6}, {0,1,5,4}, {2,6,7,3}, {0,4,6,2}, {1,3,7,5} };
+		for (const auto& Face : Faces)
+		{
+			const int32 Tris[2][3] = { { Face[0], Face[1], Face[2] }, { Face[0], Face[2], Face[3] } };
+			for (const auto& Tri : Tris)
+			{
+				TArray<FVertexInstanceID> Instances;
+				for (int32 Corner : Tri)
+				{
+					const FVertexInstanceID Instance = MD->CreateVertexInstance(Corners[Corner]);
+					A.GetVertexInstanceUVs().Set(Instance, 0, FVector2f::ZeroVector);
+					Instances.Add(Instance);
+				}
+				MD->CreatePolygon(Group, Instances);
+			}
+		}
+		UStaticMesh::FCommitMeshDescriptionParams Params;
+		Params.bMarkPackageDirty = false;
+		Mesh->CommitMeshDescription(0, Params);
+		Ctx.Session.PendingStaticMeshes.AddUnique(Mesh);
+		Ctx.Warn(TEXT("Prism sent no geometry for this mesh; a placeholder box stands in so the asset loads"));
+	}
+
 	class FStaticMeshBuilder : public FRefractionBuilder
 	{
 	public:
@@ -180,12 +234,17 @@ namespace
 			UStaticMesh* Mesh = Cast<UStaticMesh>(Ctx.Object());
 			if (!Mesh) return false;
 			const FPrismFrame* Frame = Ctx.Payload(TEXT("static_mesh"));
-			if (!Frame) return false;
+			if (!Frame)
+			{
+				MakePlaceholderMesh(Ctx, Mesh);
+				return false;
+			}
 			const FRJ H = Frame->Head();
 			const FRJ Lods = H.Get(TEXT("lods"));
 			if (Lods.Num() == 0)
 			{
 				Ctx.Warn(TEXT("mesh has no LODs"));
+				MakePlaceholderMesh(Ctx, Mesh);
 				return false;
 			}
 
@@ -219,7 +278,12 @@ namespace
 				if (!L.Read(*Frame, Lods[Lod]))
 				{
 					Ctx.Warn(FString::Printf(TEXT("LOD %d has incomplete geometry"), Lod));
-					if (Lod == 0) return false;
+					if (Lod == 0)
+					{
+						Mesh->SetNumSourceModels(0);
+						MakePlaceholderMesh(Ctx, Mesh);
+						return false;
+					}
 					Mesh->SetNumSourceModels(Lod);
 					break;
 				}

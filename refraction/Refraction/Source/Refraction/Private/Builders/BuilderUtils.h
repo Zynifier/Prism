@@ -6,6 +6,7 @@
 
 struct FEdGraphPinType;
 
+FText RefractionMakeText(FRJ Json);
 void RefractionApplyValue(FImportSession& Session, FPackageImport* Pkg, FProperty* Prop, void* Value, FRJ Json, UObject* Owner);
 void RefractionApplyStruct(FImportSession& Session, FPackageImport* Pkg, const UStruct* Struct, void* Container, FRJ Obj, UObject* Owner, FRefractionBuilder* Builder, bool bTopLevel);
 
@@ -59,6 +60,12 @@ namespace RefractionUtil
 
 	/** Blueprint pin type for a cooked property description. False when unsupported. */
 	bool PinTypeFromJson(FBuildContext& Ctx, FRJ Prop, FEdGraphPinType& Out);
+
+	/**
+	 * Keeps a graph export's node list to the nodes it owns: cooked lists can hold nulls,
+	 * and a node the list lost is still beneath the graph.
+	 */
+	void TidyGraphNodes(FBuildContext& Ctx);
 
 	/** "Name_12_0123ABCD..." -> "Name" (and the variable GUID); other names unchanged. */
 	FString StripGuidSuffix(const FString& Name, FGuid* OutGuid = nullptr);

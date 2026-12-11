@@ -18,6 +18,7 @@ using CUE4Parse.MappingsProvider.Usmap;
 using CUE4Parse.UE4.Assets;
 using CUE4Parse.UE4.Assets.Exports;
 using CUE4Parse.UE4.Objects.Core.Misc;
+using CUE4Parse.UE4.Objects.Core.Serialization;
 using CUE4Parse.UE4.Versions;
 using CUE4Parse.UE4.VirtualFileSystem;
 using Newtonsoft.Json;
@@ -30,7 +31,7 @@ public static unsafe partial class Bridge
     private const string BridgeVersion = "1.0.0";
 
     private static readonly object LoadLock = new();
-    private static volatile DefaultFileProvider? _provider;
+    private static volatile PrismProvider? _provider;
 
     [ThreadStatic] private static string? _lastError;
 
@@ -61,7 +62,7 @@ public static unsafe partial class Bridge
         return null;
     }
 
-    private static DefaultFileProvider Provider =>
+    private static PrismProvider Provider =>
         _provider ?? throw new InvalidOperationException("No game is loaded.");
 
     private static GameFile ResolveFile(string path)
@@ -163,14 +164,38 @@ public static unsafe partial class Bridge
                 _provider = null;
                 old?.Dispose();
 
-                var provider = new DefaultFileProvider(gameDir, SearchOption.AllDirectories,
-                    new VersionContainer(game), StringComparer.OrdinalIgnoreCase);
+                var provider = new PrismProvider(gameDir, SearchOption.AllDirectories,
+                    new VersionContainer(game), StringComparer.OrdinalIgnoreCase)
+                {
+                    ReadScriptData = true,
+                    ReadShaderMaps = true,
+                    ReadNaniteData = true,
+                    SkipReferencedTextures = true,
+                };
+                RegisterEditorReaders();
 
                 var mappings = (string?)cfg["mappingsPath"];
                 if (!string.IsNullOrWhiteSpace(mappings))
                 {
                     if (!File.Exists(mappings)) throw new FileNotFoundException($"Mappings file not found: {mappings}");
                     provider.MappingsContainer = new FileUsmapTypeMappingsProvider(mappings, StringComparer.OrdinalIgnoreCase);
+                }
+
+                // Editor mappings, prepared by Prism, for the editor-only companions of UEFN builds.
+                _editorMappings = null;
+                var editorMappings = (string?)cfg["editorMappingsPath"];
+                if (!string.IsNullOrWhiteSpace(editorMappings) && File.Exists(editorMappings))
+                {
+                    _editorMappings = new FileUsmapTypeMappingsProvider(editorMappings, StringComparer.OrdinalIgnoreCase).MappingsForGame;
+                    // Versions the editor mappings carry and the game's settings lack.
+                    if (cfg["editorCustomVersions"] is JArray custom && custom.Count > 0)
+                    {
+                        var existing = provider.Versions.CustomVersions?.Versions ?? [];
+                        var added = custom
+                            .Select(v => new FCustomVersion(new FGuid(((string?)v["guid"] ?? "").Replace("-", "")), (int?)v["version"] ?? 0))
+                            .Where(v => existing.All(e => e.Key != v.Key));
+                        provider.Versions.CustomVersions = new FCustomVersionContainer(existing.Concat(added));
+                    }
                 }
 
                 provider.Initialize();
@@ -204,6 +229,7 @@ public static unsafe partial class Bridge
                     ["unloadedVfs"] = provider.UnloadedVfs.Count,
                     ["requiredKeys"] = new JArray(provider.RequiredKeys.Select(k => k.ToString())),
                     ["projectName"] = provider.ProjectName,
+                    ["editorMappings"] = _editorMappings is not null,
                 };
                 return Utf8Out(summary.ToString(Formatting.None));
             }

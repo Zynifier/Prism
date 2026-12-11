@@ -193,11 +193,18 @@ public static unsafe partial class Bridge
     {
         var file = PackageFile(ReqPath(req));
         var package = Provider.LoadPackage(file);
+        // The cooked exports are read first, with the game's mappings, before any companion export.
         var json = JsonConvert.SerializeObject(Bridge.RuntimeExports(package), CompactJson);
         var frame = new Frame();
         frame.Header["path"] = file.PathWithoutExtension;
         frame.Header["isMap"] = file.Extension.Equals("umap", StringComparison.OrdinalIgnoreCase);
         frame.Header["json"] = new JArray(frame.Write(Encoding.UTF8.GetBytes(json)), frame.Length);
+        if ((bool?)req["companion"] != false && ReadCompanion(package) is { } companion)
+        {
+            frame.Header["packageName"] = package.Name;
+            frame.Header["companion"] = new JArray(frame.Write(Encoding.UTF8.GetBytes(companion.Json)), frame.Length);
+            frame.Header["companionFailed"] = companion.Failed;
+        }
         return frame;
     }
 

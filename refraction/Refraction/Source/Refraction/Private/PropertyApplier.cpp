@@ -428,3 +428,9 @@ void RefractionApplyValue(FImportSession& Session, FPackageImport* Pkg, FPropert
 	Refraction::FApplyContext Ctx{ Session, Pkg, Owner, nullptr };
 	Refraction::ApplyValue(Ctx, Prop, Value, Json);
 }
+
+/** An FText from CUE4Parse's JSON form of one (used by builders). */
+FText RefractionMakeText(FRJ Json)
+{
+	return Refraction::MakeText(Json);
+}

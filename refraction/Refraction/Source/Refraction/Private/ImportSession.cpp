@@ -625,6 +625,16 @@ bool FImportSession::ImportPackage(FPackageImport& Pkg)
 			Slot.Builder->Finish(Ctx);
 		}
 	}
+	// Package-wide fix-ups that need every export finished first (graph pins linked).
+	for (int32 I = 0; I < Pkg.Slots.Num(); ++I)
+	{
+		FExportSlot& Slot = Pkg.Slots[I];
+		if (Slot.Builder && Slot.Object)
+		{
+			FBuildContext Ctx{ *this, Pkg, I };
+			Slot.Builder->PostFinish(Ctx);
+		}
+	}
 
 	// Only assets get PostEditChange: subobjects (expressions, nodes, components)
 	// would each trigger their owner's rebuild, which the owner does once anyway.

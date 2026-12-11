@@ -74,6 +74,17 @@ impl PrismApp {
                             stat(ui, "Containers", format!("{}", g.summary["mountedVfs"].as_u64().unwrap_or(0)));
                             stat(ui, "Size", human_size(g.index.total_size));
                             stat(ui, "Load time", format!("{:.1}s", g.seconds));
+                            match (g.summary["editorMappings"]["source"].as_str(), g.summary["editorMappings"]["error"].as_str()) {
+                                (Some(source), _) => stat(ui, "Editor mappings", source.to_string()),
+                                (None, Some(e)) => {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("Failed").size(16.0).strong().color(pal.warning)).on_hover_text(e);
+                                        ui.label(RichText::new("Editor mappings").size(11.0).color(pal.text_dim));
+                                    });
+                                    ui.add_space(26.0);
+                                }
+                                _ => {}
+                            }
                             let missing = g.summary["requiredKeys"].as_array().map(|a| a.len()).unwrap_or(0);
                             if missing > 0 {
                                 ui.vertical(|ui| {

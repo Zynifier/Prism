@@ -48,7 +48,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Materials, material functions, instances, parameter collections | Full graph when editor data is present; otherwise a graph of every parameter wired to its output |
 | Blueprints, widget and animation blueprints | Parent class, variables, components, function signatures, class defaults |
 | Data tables, curve tables, string tables, user-defined structs and enums | Rows, curves, entries, members and defaults |
-| Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data |
+| Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
 | Cascade particle systems, vector fields | Modules, including the distributions that cooking strips, and field data |
 | Fonts and font faces | Font data and settings |
 | Maps | World, level, actors and components, filtered by the Levels settings |
@@ -66,13 +66,50 @@ works around it:
   user-defined struct (with its enums) under the **Native types folder** set in
   Asset Settings → Tables, so no column is lost.
 
+### Editor data on UEFN builds
+
+UEFN builds ship an editor-only companion beside many packages: an optional
+segment with what the editor saved and the cook stripped, such as Niagara
+script graphs, version data and graph pins. Prism reads it and merges it into
+the cooked exports before Refraction sees them:
+
+* Editor exports update the cooked export with the same path and type, filling
+  in the fields the cook removed. Exports only the editor has are added.
+* Graph pins (not properties, so normally lost) arrive as a `Pins` list on each
+  node, and Refraction rebuilds the pins and their links.
+* An export whose editor data could not be read in the right layout keeps its
+  cooked properties and is flagged `EditorCompanionIgnored`.
+
+Reading the companion needs the editor's property layout, which the game's
+mappings don't have. Prism builds **editor mappings** for it when a profile
+loads:
+
+1. A hand-made `<mappings>.editor.usmap` next to the mappings file, if there is
+   one.
+2. Otherwise mappings generated from the UEFN editor binary
+   (`Binaries/Win64/UnrealEditor*.exe` or `.dll`, found above the game's
+   `Content/Paks`). They are cached in Prism's data folder and rebuilt when the
+   binary changes.
+3. Otherwise an engine schema dumped from your own editor, placed next to the
+   mappings file (or a folder above it) as `EngineSchema-5.4.json`:
+
+   ```powershell
+   UnrealEditor-Cmd.exe MyProject.uproject -run=RefractionSchemaDump -out=EngineSchema-5.4.json
+   ```
+
+The Home page shows which source was used.
+
 ### Limits
 
 * **Cooked graphs.** Cooked games don't contain material, Niagara or Blueprint
   editor graphs:
   * Materials without editor data get a parameter graph, not the authored one.
-  * Niagara scripts are imported without their module stacks.
+  * Niagara scripts are imported without their module stacks, except on UEFN
+    builds (see [Editor data on UEFN builds](#editor-data-on-uefn-builds)).
+    Calls to modules the game doesn't ship are taken out so the rest compiles.
   * Blueprint event graphs and animation graphs are not rebuilt yet.
+* **Meshes without geometry.** A static mesh Prism cannot decode is reported as
+  failed and saved with a placeholder box, so loading it later doesn't assert.
 * **CUE4Parse format support.** Assets CUE4Parse cannot read are reported as
   failed:
   * static and skeletal meshes from very old engines (UE 4.16);
@@ -208,6 +245,9 @@ next to its config, `refraction.json`, with the port and a random token.
 * Refraction sends that token with every request. Requests from browsers are
   refused.
 * One `resolve` call returns the whole dependency closure in import order.
+* Package replies that carry an editor companion are merged in Rust
+  (`app/src/companion.rs`) before they are returned, so Refraction only ever
+  sees one export list.
 * Refraction fetches packages and their decoded payloads on worker threads
   while the game thread builds earlier ones.
 

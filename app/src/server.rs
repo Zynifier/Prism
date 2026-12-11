@@ -360,7 +360,8 @@ fn route(state: &State, req: &Request) -> Response {
                 return Response::error(409, "No profile is loaded in Prism");
             }
             let Ok(body) = std::str::from_utf8(&req.body) else { return Response::error(400, "Body is not UTF-8") };
-            match bridge.request(body) {
+            // A package's editor companion arrives beside its cooked exports; merge it here.
+            match bridge.request(body).and_then(crate::companion::merge_frame) {
                 Ok(frame) => Response::bytes(frame),
                 Err(e) => Response::error(500, &e),
             }

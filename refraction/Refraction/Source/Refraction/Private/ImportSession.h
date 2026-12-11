@@ -97,6 +97,9 @@ public:
 	/** Runs after every export of the package is built (compile, rebuild). */
 	virtual void Finish(FBuildContext& Ctx) {}
 
+	/** Runs after every export of the package has finished. */
+	virtual void PostFinish(FBuildContext& Ctx) {}
+
 	/** Whether the session creates the export at ChildIndex inside this object. False leaves it to this builder. */
 	virtual bool AcceptSubobject(FBuildContext& Ctx, int32 ChildIndex) { return true; }
 

@@ -4,12 +4,16 @@ version = "1.0.0"
 edition = "2024"
 
 [dependencies]
+brotli-decompressor = "6.4.2"
 dirs = "7.0.0"
 discord-rich-presence = "1.1.0"
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.38.0"
 libloading = "0.9.1"
+memmap2 = "0.9.12"
+oozextract = "0.5.7"
 rfd = "0.18.0"
+ruzstd = "0.9.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 

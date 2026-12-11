@@ -18,6 +18,21 @@ use crate::index::FileIndex;
 /// Native codec initialization (Oodle / zlib-ng) happens once per process.
 static NATIVES: OnceLock<Result<Option<String>, String>> = OnceLock::new();
 
+/// Editor mappings for the profile's build, when it has any (see `editor_mappings`).
+fn prepare_editor_mappings(profile: &Profile, stage: &dyn Fn(&str)) -> Result<Option<crate::editor_mappings::Prepared>, String> {
+    if profile.mappings_path.trim().is_empty() {
+        return Ok(None);
+    }
+    crate::editor_mappings::prepare(
+        Path::new(profile.mappings_path.trim()),
+        Path::new(profile.game_dir.trim()),
+        profile.engine_version(),
+        &data_dir().join("mappings"),
+        &format!("profile-{}", profile.id),
+        stage,
+    )
+}
+
 fn natives(bridge: &Bridge) -> &'static Result<Option<String>, String> {
     NATIVES.get_or_init(|| bridge.init_natives(&data_dir().join("natives")))
 }
@@ -82,8 +97,21 @@ impl Worker {
             let stage = |s: &str| send(Msg::LoadStage { generation, stage: s.to_string() });
             stage("Preparing codecs");
             let _ = natives(b);
+            stage("Preparing editor mappings");
+            let editor = prepare_editor_mappings(&profile, &stage);
+            let mut config: Value = serde_json::from_str(&profile.bridge_config()).unwrap_or_default();
+            if let Ok(Some(e)) = &editor {
+                config["editorMappingsPath"] = json!(e.merged_path.to_string_lossy());
+                config["editorCustomVersions"] =
+                    json!(e.custom_versions.iter().map(|(guid, version)| json!({ "guid": guid, "version": version })).collect::<Vec<_>>());
+            }
             stage("Mounting containers");
-            let result = b.load(&profile.bridge_config()).and_then(|summary| {
+            let result = b.load(&config.to_string()).and_then(|mut summary| {
+                summary["editorMappings"] = match &editor {
+                    Ok(Some(e)) => json!({ "source": e.source.label(), "note": e.note }),
+                    Ok(None) => Value::Null,
+                    Err(e) => json!({ "error": e }),
+                };
                 stage("Indexing files");
                 let listing = b.list_files()?;
                 let index = Arc::new(FileIndex::build(listing));
