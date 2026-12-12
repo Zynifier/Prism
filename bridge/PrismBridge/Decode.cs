@@ -31,6 +31,7 @@ using CUE4Parse_Conversion.Meshes;
 using CUE4Parse_Conversion.Options;
 using CUE4Parse_Conversion.Sounds;
 using CUE4Parse_Conversion.Textures;
+using CUE4Parse_Conversion.Writers.ActorX.Structs.Animations;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -62,6 +63,7 @@ public static unsafe partial class Bridge
         {
             var req = JObject.Parse(Utf8In(requestPtr));
             var op = (string?)req["op"] ?? throw new ArgumentException("op is required.");
+            UseMeshLayout(_ue53Layout);
             var frame = op switch
             {
                 "package" => PackageJson(req),
@@ -76,6 +78,8 @@ public static unsafe partial class Bridge
                 "vector_field" => VectorField(req),
                 "file" => RawFile(req),
                 "vertex_colors" => VertexColors(req),
+                "font_face" => FontFace(req),
+                "material_graph" => MaterialGraph(req),
                 _ => throw new ArgumentException($"Unknown op: {op}"),
             };
             return frame.Finish(outLength);
@@ -467,13 +471,7 @@ public static unsafe partial class Bridge
     /// six are [offset, bytes] into the blob.
     private static Frame StaticMesh(JObject req)
     {
-        FailureSink.EnsureInstalled();
-        var heard = new List<(string Type, string Name, bool InProperties, string Error)>();
-        var previous = FailureSink.Current;
-        FailureSink.Current = heard;
-        UStaticMesh mesh;
-        try { mesh = LoadExport<UStaticMesh>(req); }
-        finally { FailureSink.Current = previous; }
+        var mesh = LoadStaticMesh(req, out var heard);
         var readError = string.Join(" | ", heard.Where(h => h.Name == mesh.Name || h.Name == "").Select(h => h.Error));
         var nanite = ((string?)req["nanite"]) switch
         {
@@ -513,7 +511,7 @@ public static unsafe partial class Bridge
     /// bone indices (u16) and weights (f32) for all influences in order.
     private static Frame SkeletalMesh(JObject req)
     {
-        var mesh = LoadExport<USkeletalMesh>(req);
+        var mesh = LoadSkeletalMesh(req);
         if (!MeshConverter.TryConvert(mesh, out var dto, Quality(req)) || dto is null)
             throw new InvalidDataException($"{mesh.Name} has no readable geometry.");
 
@@ -729,19 +727,28 @@ public static unsafe partial class Bridge
     private static Frame Animation(JObject req)
     {
         var sequence = LoadExport<UAnimSequence>(req);
-        var set = AnimConverter.ConvertAnims(sequence);
-        var seq = set?.Sequences.FirstOrDefault() ?? throw new InvalidDataException($"{sequence.Name} has no decodable tracks.");
-
+        // ConvertAnims rebuilds a valid additive on its base pose itself (and its result then
+        // reports the base sequence as its original); anything else keeps the stored deltas.
         var additiveApplied = false;
-        if (seq.IsAdditive && sequence.RefPoseSeq?.Load<UAnimSequence>() is { } basePose && set!.Skeleton is { } skel)
+        string? additiveError = null;
+        CAnimSet? set;
+        try
         {
-            try
-            {
-                seq = AnimConverter.ConvertAdditive(seq, basePose, skel);
-                additiveApplied = true;
-            }
-            catch (Exception) { }
+            set = AnimConverter.ConvertAnims(sequence);
+            additiveApplied = sequence.IsValidAdditive();
         }
+        catch (Exception e) when (sequence.IsValidAdditive())
+        {
+            // The base pose did not read: keep the deltas and let the editor rebuild them.
+            additiveError = $"base pose did not convert ({e.Message.Split('\n')[0]})";
+            var type = sequence.AdditiveAnimType;
+            sequence.AdditiveAnimType = EAdditiveAnimationType.AAT_None;
+            try { set = AnimConverter.ConvertAnims(sequence); }
+            finally { sequence.AdditiveAnimType = type; }
+        }
+        var seq = set?.Sequences.FirstOrDefault() ?? throw new InvalidDataException($"{sequence.Name} has no decodable tracks.");
+        if (sequence.AdditiveAnimType != EAdditiveAnimationType.AAT_None && !additiveApplied)
+            additiveError ??= $"base pose {sequence.RefPoseType} is not usable";
 
         var frames = Math.Max(1, seq.NumFrames);
         var boneInfo = set!.Skeleton.ReferenceSkeleton.FinalRefBoneInfo;
@@ -793,6 +800,7 @@ public static unsafe partial class Bridge
         frame.Header["fps"] = frames > 1 && sequence.SequenceLength > 0 ? (frames - 1) / sequence.SequenceLength : seq.FramesPerSecond;
         frame.Header["length"] = sequence.SequenceLength;
         frame.Header["additiveApplied"] = additiveApplied;
+        if (additiveError is not null) frame.Header["additiveError"] = additiveError;
         frame.Header["tracks"] = tracks;
         frame.Header["curves"] = curves;
         return frame;
@@ -820,15 +828,71 @@ public static unsafe partial class Bridge
 
     /// Decoded audio. `format` is the container the data is in ("wav" when the
     /// codec could be decoded to PCM, otherwise the source codec).
+    /// The font file a font face keeps inline (UE4 font faces stored inside the font package).
+    /// Header: { name, data: [offset, bytes] }.
+    private static Frame FontFace(JObject req)
+    {
+        var face = LoadExport<CUE4Parse.UE4.Assets.Exports.Engine.Font.UFontFace>(req);
+        var data = face.FontFaceData?.Data;
+        if (data is not { Length: > 0 }) throw new InvalidDataException($"{face.Name} has no inline font data.");
+        var frame = new Frame();
+        frame.Header["name"] = face.Name;
+        frame.Header["data"] = new JArray(frame.Write(data), data.Length);
+        return frame;
+    }
+
     private static Frame Audio(JObject req)
     {
         var obj = LoadExport<UObject>(req);
-        SoundDecoder.Decode(obj, true, out var format, out var data);
+        string? format;
+        byte[]? data;
+        if (obj is UPrismSoundWave wave && wave.JoinLegacy(out var legacyFormat) is { } joined)
+        {
+            format = legacyFormat;
+            data = SoundDecoder.Decompress(true, ref format, joined);
+        }
+        else SoundDecoder.Decode(obj, true, out format, out data);
         if (data is null || data.Length == 0) throw new InvalidDataException($"{obj.Name} has no audio data.");
         var frame = new Frame();
         frame.Header["name"] = obj.Name;
         frame.Header["format"] = format?.ToLowerInvariant() ?? "";
         frame.Header["data"] = new JArray(frame.Write(data), data.Length);
+        return frame;
+    }
+
+    /// A material's expression graph rebuilt from the shader map cooked into it (UE4 packages
+    /// keep the compiled shaders inline but strip the expressions that computed them). `graph`
+    /// holds the expressions and pin links; `textures` the path names its texture indices name.
+    private static Frame MaterialGraph(JObject req)
+    {
+        var file = PackageFile(ReqPath(req));
+        var material = LoadExport<UObject>(req);
+        if (Provider.LoadPackage(file) is not CUE4Parse.UE4.Assets.Package package)
+            throw new InvalidDataException($"{file.Path} keeps no inline shader maps.");
+        var head = file.Read();
+        var tail = Provider.TryGetGameFile(file.PathWithoutExtension + ".uexp", out var uexp) ? uexp.Read() : [];
+        var bytes = new byte[head.Length + tail.Length];
+        head.CopyTo(bytes, 0);
+        tail.CopyTo(bytes, head.Length);
+        var names = package.NameMap.Select(n => n.Name).ToArray();
+        var log = new List<string>();
+        var frame = new Frame();
+        var graph = MaterialDecompiler.MaterialPermutations.Decompile(bytes, names, material.Name, log, out var failure, out var platform, out var description);
+        if (graph is not null)
+        {
+            // Static switch logic from the permutations the game's instances compiled.
+            if (req.Value<bool?>("switches") ?? true)
+            {
+                try { graph = MaterialDecompiler.MaterialPermutations.WithSwitches(Provider, material, graph, log); }
+                catch (Exception e) { log.Add("static switches: " + e.Message); }
+            }
+            frame.Header["graph"] = graph;
+            frame.Header["platform"] = platform;
+            frame.Header["description"] = description;
+        }
+        if (failure is not null) frame.Header["error"] = failure;
+        frame.Header["textures"] = new JArray(MaterialDecompiler.MaterialTextures.Referenced(material).Select(t => (JToken)t));
+        if (log.Count > 0) frame.Header["log"] = new JArray(log.Take(20).Select(l => (JToken)l));
         return frame;
     }
 }

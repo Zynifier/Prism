@@ -204,6 +204,7 @@ public static unsafe partial class Bridge
                 provider.PostMount();
                 provider.LoadVirtualPaths();
                 _provider = provider;
+                ResetMeshLayout();
 
                 var summary = new JObject
                 {

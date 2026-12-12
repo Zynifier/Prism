@@ -48,8 +48,8 @@
     </PropertyGroup>
     <Error Condition="'$(_PrismCue4ParseIn)' == ''" Text="CUE4Parse.dll was not found among the NativeAOT references." />
     <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_PrismCue4ParseOut)'))" />
-    <MSBuild Projects="$(IlFixProject)" Targets="Restore" Properties="Configuration=Release" Condition="!Exists('$(_PrismCue4ParseOut)')" />
-    <MSBuild Projects="$(IlFixProject)" Targets="Build" Properties="Configuration=Release" Condition="!Exists('$(_PrismCue4ParseOut)')" />
+    <MSBuild Projects="$(IlFixProject)" Targets="Restore" Properties="Configuration=Release" RemoveProperties="RuntimeIdentifier;SelfContained;PublishAot;_IsPublishing" Condition="!Exists('$(_PrismCue4ParseOut)')" />
+    <MSBuild Projects="$(IlFixProject)" Targets="Build" Properties="Configuration=Release" RemoveProperties="RuntimeIdentifier;SelfContained;PublishAot;_IsPublishing" Condition="!Exists('$(_PrismCue4ParseOut)')" />
     <Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)..\IlFix\bin\Release\net10.0\IlFix.dll&quot; &quot;$(_PrismCue4ParseIn)&quot; &quot;$(_PrismCue4ParseOut)&quot;" Condition="!Exists('$(_PrismCue4ParseOut)')" />
     <ItemGroup>
       <IlcReference Remove="@(_PrismCue4Parse)" />

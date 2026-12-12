@@ -105,6 +105,8 @@ public static unsafe partial class Bridge
     {
         // Every graph node derives from EdGraphNode, where the search for a reader ends up.
         ObjectTypeRegistry.RegisterClass("EdGraphNode", typeof(UPrismGraphNode));
+        // Streamed sound waves cooked before UE 4.19 (see SoundLayouts.cs).
+        ObjectTypeRegistry.RegisterClass("SoundWave", typeof(UPrismSoundWave));
         foreach (var type in new[]
                  {
                      "NiagaraDataInterfaceCurve", "NiagaraDataInterfaceVector2DCurve", "NiagaraDataInterfaceVectorCurve",
