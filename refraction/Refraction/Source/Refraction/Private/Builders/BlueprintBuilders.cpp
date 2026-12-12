@@ -10,6 +10,7 @@
 // (BytecodeGraphs.cpp) and applies the class defaults.
 
 #include "Builders/BuilderUtils.h"
+#include "Builders/AnimGraphs.h"
 #include "Builders/BytecodeGraphs.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
@@ -179,8 +180,7 @@ namespace
 
 			if (UAnimBlueprint* Anim = Cast<UAnimBlueprint>(BP))
 			{
-				Anim->TargetSkeleton = Cast<USkeleton>(Ctx.Session.ResolveReference(J.Get(TEXT("TargetSkeleton")), &Ctx.Package));
-				if (Settings.GetBool(TEXT("import_anim_graphs"), true)) Ctx.Warn(TEXT("anim graph nodes are compiled into the class and are not rebuilt; variables, functions and defaults are"));
+				Anim->TargetSkeleton = Cast<USkeleton>(Ctx.Session.ResolveReference(J.Get(TEXT("Properties")).Get(TEXT("TargetSkeleton")), &Ctx.Package));
 			}
 
 			// Interfaces.
@@ -252,6 +252,8 @@ namespace
 			{
 				const FString Name = P.GetString(TEXT("Name"));
 				if (Reserved.Contains(Name) || FindFProperty<FProperty>(BP->ParentClass, *Name)) continue;
+				// Anim graph nodes and their folded data are members the anim compiler adds.
+				if (Cast<UAnimBlueprint>(BP) && RefractionAnim::IsCompiledMember(Name, P)) continue;
 				if (P.GetString(TEXT("Type")) == TEXT("MulticastDelegateProperty") || P.GetString(TEXT("Type")) == TEXT("MulticastInlineDelegateProperty"))
 				{
 					AddDispatcher(Ctx, BP, P);
@@ -266,7 +268,9 @@ namespace
 				for (int32 Child : Children)
 				{
 					const FExportSlot& S = Ctx.Package.Slots[Child];
-					if (S.Type == TEXT("Function")) AddFunction(Ctx, BP, S.Json);
+					if (S.Type != TEXT("Function")) continue;
+					if (Cast<UAnimBlueprint>(BP) && RefractionAnim::IsCompiledFunction(Ctx, S.Json.GetString(TEXT("Name")))) continue;
+					AddFunction(Ctx, BP, S.Json);
 				}
 			}
 
@@ -281,10 +285,18 @@ namespace
 			if (!BP) return;
 			FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
 
+			// Anim graph: nodes bind to the variables the first compile created.
+			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
+			if (UAnimBlueprint* Anim = Cast<UAnimBlueprint>(BP); Anim && Settings.GetBool(TEXT("import_anim_graphs"), true))
+			{
+				RefractionAnim::Rebuild(Ctx, Anim);
+				FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
+				if (BP->Status == BS_Error) Ctx.Warn(TEXT("anim graph: the rebuilt blueprint does not compile; open it to see which nodes"));
+			}
+
 			// Logic: the compiled script turned back into graph nodes, now that the class has
 			// its own functions and components to call.
-			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
-			if (Settings.GetBool(TEXT("import_logic"), true) && Settings.GetBool(TEXT("import_functions"), true) && !Cast<UAnimBlueprint>(BP))
+			if (Settings.GetBool(TEXT("import_logic"), true) && Settings.GetBool(TEXT("import_functions"), true))
 			{
 				TArray<UEdGraphNode*> Created = RefractionGraphs::Rebuild(Ctx, BP);
 				if (Created.Num() > 0) RefractionGraphs::CompileAndPrune(Ctx, BP, Created);
@@ -312,7 +324,7 @@ namespace
 						// The event graph frame is created by compilation, not stored data.
 						struct FDefaultsFilter : FRefractionBuilder
 						{
-							virtual bool SkipProperty(const FString& Name) const override { return Name == TEXT("UberGraphFrame"); }
+							virtual bool SkipProperty(const FString& Name) const override { return Name == TEXT("UberGraphFrame") || RefractionAnim::IsCompiledMember(Name); }
 						} Filter;
 						RefractionApplyStruct(Ctx.Session, &Ctx.Package, CDO->GetClass(), CDO, Props, CDO, &Filter, true);
 					}

@@ -1191,6 +1191,8 @@ namespace RefractionGraphs
 				const FRJ Code = Slot.Json.Get(TEXT("ScriptBytecode"));
 				const int32 Offset = StubEntry(Code);
 				if (Offset == INDEX_NONE) continue;
+				// Anim node input handlers; the anim graph rebuild reports these.
+				if (Slot.Name.StartsWith(TEXT("EvaluateGraphExposedInputs_"))) continue;
 				UK2Node_Event* Event = FindEvent(EventGraph, FName(*Slot.Name));
 				if (!Event && Slot.Name.StartsWith(TEXT("BndEvt__"))) Event = MakeBoundEvent(S, EventGraph, Slot.Name);
 				if (!Event)

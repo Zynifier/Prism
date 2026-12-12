@@ -789,7 +789,8 @@ public static unsafe partial class Bridge
 
         frame.Header["name"] = sequence.Name;
         frame.Header["frames"] = frames;
-        frame.Header["fps"] = seq.FramesPerSecond;
+        // Keys sit on both ends of the sequence: N keys span N - 1 frames.
+        frame.Header["fps"] = frames > 1 && sequence.SequenceLength > 0 ? (frames - 1) / sequence.SequenceLength : seq.FramesPerSecond;
         frame.Header["length"] = sequence.SequenceLength;
         frame.Header["additiveApplied"] = additiveApplied;
         frame.Header["tracks"] = tracks;

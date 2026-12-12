@@ -44,10 +44,10 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Textures (2D, cube, array, volume, light profile) | Source pixels from every mip and slice; HDR stays float |
 | Static meshes | LODs, UV channels, colors, sections, materials, sockets, collision |
 | Skeletal meshes, skeletons, physics assets | Reference skeleton, skin weights, morph targets, bodies and constraints, and which bodies don't collide |
-| Animation sequences, montages, composites, blend spaces | Bone tracks and curves (additives rebuilt on their base pose), notifies, sections, slots, samples |
+| Animation sequences, montages, composites, blend spaces | Bone tracks and curves (additives rebuilt on their base pose, or on the reference pose when cooking dropped the base), notifies, sections, slots, samples; frame rates the project rate does not divide are resampled to it |
 | Sound waves, sound cues | PCM audio (Bink, Opus, Vorbis, ADPCM and RAD are decoded with the editor's own decoders), cue graphs |
 | Materials, material functions, instances, parameter collections | Full graph when editor data is present, with function calls refreshed from the functions they call and a marked reroute for any node this engine has no class for; otherwise a graph of every cached parameter wired to its output. Instances keep their Nanite override material and texture streaming data |
-| Blueprints, widget and animation blueprints | Parent class, variables, components, widget trees, class defaults, functions and event graphs rebuilt from the compiled script |
+| Blueprints, widget and animation blueprints | Parent class, variables, components, widget trees, class defaults, functions and event graphs rebuilt from the compiled script; anim graphs with their nodes, settings, cached poses, state machines (states, conduits, transitions) and variable bindings |
 | Control Rigs | Native Control Rig Blueprints with hierarchy, control settings, member variables and editable RigVM graphs rebuilt from compiled instructions |
 | Data tables, curve tables, string tables, user-defined structs and enums | Rows, curves, entries, members and defaults |
 | Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
@@ -120,7 +120,16 @@ The Home page shows which source was used.
     the original comments, collapsed graphs or other editor-only structure.
     The import log reports unsupported instructions and missing units or links.
     A graph that compiles is not a guarantee of identical animation.
-  * Animation blueprint anim graphs are not rebuilt yet.
+  * Animation blueprint anim graphs are rebuilt from the nodes the compiler
+    leaves in the class (the **Animation graphs** setting): node settings, including
+    the ones folded into class data, pose links, cached poses, state machines
+    with their states, conduits and transitions, and node inputs read straight
+    from a variable. Variables of a game class the project lacks are added to
+    the Blueprint so the graph still compiles, and a blend by enum whose enum
+    is missing becomes a blend by int. Inputs computed by Blueprint logic,
+    transition rules bound in game code, custom transition blend graphs and
+    anim layer graphs are not rebuilt; the import log counts them. Layout is
+    generated.
 * **Meshes without geometry.** A static mesh Prism cannot decode is reported as
   failed and saved with a placeholder box, so loading it later doesn't assert.
 * **Painted vertex colors.** Colors painted on a placed mesh are moved onto the

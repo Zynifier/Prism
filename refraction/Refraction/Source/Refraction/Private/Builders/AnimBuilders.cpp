@@ -7,6 +7,7 @@
 // setting come through the property applier; builders only re-link them.
 
 #include "Builders/BuilderUtils.h"
+#include "Animation/AnimationSettings.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimComposite.h"
@@ -105,14 +106,26 @@ namespace
 			if (!Frame) return false;
 			const FRJ H = Frame->Head();
 			const int32 Keys = FMath::Max<int32>(1, (int32)H.GetInt(TEXT("frames"), 1));
-			const FFrameRate Rate = RateFor(H.GetDouble(TEXT("fps"), 30.0));
+			// N keys span N - 1 frames; older Prism builds reported N / length.
+			const double HeadLength = H.GetDouble(TEXT("length"), 0.0);
+			const double SourceFps = Keys > 1 && HeadLength > 0.0 ? (Keys - 1) / HeadLength : H.GetDouble(TEXT("fps"), 30.0);
+			FFrameRate Rate = RateFor(SourceFps);
+			// Compression samples at the project rate and asserts on keys between its frames, so
+			// rates that do not divide into it (30.667 fps cooked sequences) are resampled to it.
+			const FFrameRate ProjectRate = UAnimationSettings::Get()->GetDefaultFrameRate();
+			const bool bResample = Keys > 1 && SourceFps > 0.0 && !Rate.IsMultipleOf(ProjectRate) && !Rate.IsFactorOf(ProjectRate);
+			const double Length = Keys > 1 && SourceFps > 0.0 ? (Keys - 1) / SourceFps : 0.0;
+			if (bResample) Rate = ProjectRate;
 			const bool bAdditiveApplied = H.GetBool(TEXT("additiveApplied"));
 
 			// Additive data Prism could not rebuild on a base sequence: rebuild it on the reference pose.
 			const bool bAdditive = Seq->AdditiveAnimType != AAT_None;
+			// Cooking drops the base sequence; without it the deltas are kept against the reference pose.
+			const bool bLostBase = (Seq->RefPoseType == ABPT_AnimFrame || Seq->RefPoseType == ABPT_AnimScaled) && !Seq->RefPoseSeq;
 			const bool bRebuildOnRefPose = bAdditive && !bAdditiveApplied
 				&& Ctx.Settings().Flag(TEXT("animation"), TEXT("rebuild_additive"), true)
-				&& Seq->RefPoseType == ABPT_RefPose;
+				&& (Seq->RefPoseType == ABPT_RefPose || bLostBase);
+			if (bRebuildOnRefPose && bLostBase) Seq->RefPoseType = ABPT_RefPose;
 			if (bAdditive && !bAdditiveApplied && !bRebuildOnRefPose)
 			{
 				Ctx.Warn(TEXT("additive keys could not be rebuilt on their base pose; imported as stored"));
@@ -125,7 +138,7 @@ namespace
 			Controller.ResetModel(false);
 			Controller.SetFrameRate(Rate, false);
 			// Frames are intervals between keys; a single pose becomes a one-frame hold.
-			const int32 OutKeys = FMath::Max(2, Keys);
+			const int32 OutKeys = bResample ? FMath::Max(2, FMath::RoundToInt(Length * Rate.AsDecimal()) + 1) : FMath::Max(2, Keys);
 			Controller.SetNumberOfFrames(FFrameNumber(OutKeys - 1), false);
 
 			const FRJ Tracks = H.Get(TEXT("tracks"));
@@ -147,10 +160,16 @@ namespace
 				Scale.SetNumUninitialized(OutKeys);
 				for (int32 K = 0; K < OutKeys; ++K)
 				{
-					const int32 O = FMath::Min(K, Keys - 1) * 10;
-					FVector3f P(D[O], D[O + 1], D[O + 2]);
-					FQuat4f Q(D[O + 3], D[O + 4], D[O + 5], D[O + 6]);
-					FVector3f S(D[O + 7], D[O + 8], D[O + 9]);
+					// Source key (and blend to the next one) for this output key.
+					double Source = FMath::Min(K, Keys - 1);
+					if (bResample) Source = FMath::Clamp(FMath::Min(K / Rate.AsDecimal(), Length) * SourceFps, 0.0, double(Keys - 1));
+					const int32 K0 = FMath::FloorToInt32(Source);
+					const int32 K1 = FMath::Min(K0 + 1, Keys - 1);
+					const float Alpha = float(Source - K0);
+					const int32 O = K0 * 10, O1 = K1 * 10;
+					FVector3f P = FMath::Lerp(FVector3f(D[O], D[O + 1], D[O + 2]), FVector3f(D[O1], D[O1 + 1], D[O1 + 2]), Alpha);
+					FQuat4f Q = FQuat4f::Slerp(FQuat4f(D[O + 3], D[O + 4], D[O + 5], D[O + 6]).GetNormalized(), FQuat4f(D[O1 + 3], D[O1 + 4], D[O1 + 5], D[O1 + 6]).GetNormalized(), Alpha);
+					FVector3f S = FMath::Lerp(FVector3f(D[O + 7], D[O + 8], D[O + 9]), FVector3f(D[O1 + 7], D[O1 + 8], D[O1 + 9]), Alpha);
 					if (bRebuildOnRefPose)
 					{
 						// Local-space additive: rotation pre-multiplied, translation added, scale stored as (ratio - 1).
