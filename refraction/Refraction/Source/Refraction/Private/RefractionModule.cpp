@@ -387,7 +387,7 @@ public:
 		//   Refraction.Import -queue=<file>   (one parameter line per import, run in order)
 		// Runs on the next tick, so it can be passed to the editor with -ExecCmds.
 		ImportCommand = MakeUnique<FAutoConsoleCommand>(TEXT("Refraction.Import"),
-			TEXT("Import from Prism: -pathsfile=<file> [-depth=N] [-overwrite] [-report=<file>] [-verifymaterials], or -queue=<file of parameter lines>"),
+			TEXT("Import from Prism: -pathsfile=<file> [-depth=N] [-overwrite] [-report=<file>] [-verifymaterials], or -queue=<file of parameter lines>; -quit closes the editor afterwards"),
 			FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 			{
 				const FString Params = FString::Join(Args, TEXT(" "));
@@ -410,6 +410,7 @@ public:
 						RefractionRunImport(Run);
 					}
 					UE_LOG(LogTemp, Display, TEXT("Refraction.Import: %d import(s) done"), Runs.Num());
+					if (FParse::Param(*Params, TEXT("quit"))) FPlatformMisc::RequestExit(false, TEXT("Refraction.Import -quit"));
 					return false;
 				}), 1.0f);
 			}));

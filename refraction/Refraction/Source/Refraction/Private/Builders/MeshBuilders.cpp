@@ -76,9 +76,11 @@ namespace
 	/**
 	 * Fills a mesh description: one polygon group per section (named after its
 	 * material slot), per-vertex-instance normals/tangents/UVs/colors.
-	 * `VertexMap` maps a decoded vertex to its mesh-description vertex.
+	 * `VertexMap` maps a decoded vertex to its mesh-description vertex. With `bPerCorner` every
+	 * triangle corner gets its own vertex instance: the skeletal mesh build turns each instance
+	 * into one wedge and asserts on fewer than three per face.
 	 */
-	void FillDescription(FMeshDescription& MD, FStaticMeshAttributes& A, const FLodView& L, const TArray<FName>& SlotNames, const TArray<FVertexID>& VertexMap, TArray<int32>& OutSectionMaterials)
+	void FillDescription(FMeshDescription& MD, FStaticMeshAttributes& A, const FLodView& L, const TArray<FName>& SlotNames, const TArray<FVertexID>& VertexMap, TArray<int32>& OutSectionMaterials, bool bPerCorner = false)
 	{
 		TVertexInstanceAttributesRef<FVector3f> InstNormals = A.GetVertexInstanceNormals();
 		TVertexInstanceAttributesRef<FVector3f> InstTangents = A.GetVertexInstanceTangents();
@@ -93,7 +95,7 @@ namespace
 		Instances.Init(INDEX_NONE, L.NumVertices);
 		auto Instance = [&](int32 V) -> FVertexInstanceID
 		{
-			if (Instances[V] != INDEX_NONE) return Instances[V];
+			if (!bPerCorner && Instances[V] != INDEX_NONE) return Instances[V];
 			const FVertexInstanceID I = MD.CreateVertexInstance(VertexMap[V]);
 			InstNormals[I] = FVector3f(L.Normals[V * 4], L.Normals[V * 4 + 1], L.Normals[V * 4 + 2]);
 			InstTangents[I] = FVector3f(L.Tangents[V * 4], L.Tangents[V * 4 + 1], L.Tangents[V * 4 + 2]);
@@ -110,7 +112,7 @@ namespace
 		};
 
 		const int32 NumTris = L.Indices.Num() / 3;
-		MD.ReserveNewVertexInstances(L.NumVertices);
+		MD.ReserveNewVertexInstances(bPerCorner ? L.Indices.Num() : L.NumVertices);
 		MD.ReserveNewTriangles(NumTris);
 		MD.ReserveNewPolygons(NumTris);
 		MD.ReserveNewEdges(NumTris * 2);
@@ -587,7 +589,7 @@ namespace
 				}
 
 				TArray<int32> SectionMaterials;
-				FillDescription(MD, A, L, Names, VertexMap, SectionMaterials);
+				FillDescription(MD, A, L, Names, VertexMap, SectionMaterials, true);
 				Mesh->CreateMeshDescription(Lod, MoveTemp(MD));
 				USkeletalMesh::FCommitMeshDescriptionParams Params;
 				Params.bMarkPackageDirty = false;

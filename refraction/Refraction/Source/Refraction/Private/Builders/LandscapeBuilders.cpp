@@ -201,6 +201,26 @@ namespace
 			HeightData.Add(FGuid(), MoveTemp(Heights));
 			TMap<FGuid, TArray<FLandscapeImportLayerInfo>> LayerData;
 			LayerData.Add(FGuid(), MoveTemp(Layers));
+			// Re-importing into a level saved by an earlier import: the landscape it built is still
+			// here, and the engine only imports into an empty proxy.
+			if (!Proxy->LandscapeComponents.IsEmpty() || !Proxy->CollisionComponents.IsEmpty())
+			{
+				ULandscapeInfo* Existing = Proxy->GetLandscapeInfo();
+				for (ULandscapeComponent* C : Proxy->LandscapeComponents)
+				{
+					if (!C) continue;
+					if (Existing) Existing->UnregisterActorComponent(C);
+					C->DestroyComponent();
+				}
+				for (ULandscapeHeightfieldCollisionComponent* C : Proxy->CollisionComponents)
+				{
+					if (!C) continue;
+					if (Existing) Existing->UnregisterCollisionComponent(C);
+					C->DestroyComponent();
+				}
+				Proxy->LandscapeComponents.Empty();
+				Proxy->CollisionComponents.Empty();
+			}
 			Proxy->Import(Guid, Min.X, Min.Y, Max.X, Max.Y, Subsections, SubsectionQuads, HeightData, TEXT(""), LayerData, ELandscapeImportAlphamapType::Additive);
 
 			// Cooked textures and material instances the old components used are now unreferenced.
