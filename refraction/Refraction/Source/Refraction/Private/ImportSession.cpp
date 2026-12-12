@@ -186,6 +186,18 @@ void FImportSession::Warn(const FString& Message)
 {
 	UE_LOG(LogRefraction, Warning, TEXT("%s"), *Message);
 	if (Report.Warnings.Num() < 50000) Report.Warnings.Add(Message);
+
+	// Builder warnings read "<package>: <message>"; the rest belong to the package being imported.
+	FString Asset = ActiveAsset, Text = Message;
+	int32 Colon = INDEX_NONE;
+	if (Message.StartsWith(TEXT("/")) && Message.FindChar(TEXT(':'), Colon) && Colon + 1 < Message.Len() && Message[Colon + 1] == TEXT(' ') && !Message.Left(Colon).Contains(TEXT(" ")))
+	{
+		Asset = Message.Left(Colon);
+		Text = Message.Mid(Colon + 2);
+	}
+	bool bSeen = false;
+	IssueKeys.Add(Asset + TEXT("\n") + Text, &bSeen);
+	if (!bSeen && Report.Issues.Num() < 100000) Report.Issues.Add({ Asset, Text });
 }
 
 void FImportSession::NoteUnplaced(const UStruct* Struct, const FString& Name)
@@ -552,6 +564,7 @@ bool FImportSession::CreateSlot(FPackageImport& Pkg, int32 Index)
 
 bool FImportSession::ImportPackage(FPackageImport& Pkg)
 {
+	TGuardValue<FString> Active(ActiveAsset, Pkg.TargetPath);
 	Pkg.Package = CreatePackage(*Pkg.TargetPath);
 	if (!Pkg.Package) return false;
 	Pkg.Package->FullyLoad();
@@ -711,8 +724,18 @@ void FImportSession::PostProgress(int32 Done, int32 Total, const FString& Curren
 		}
 	}
 	Failed += TEXT("]");
-	const FString Body = FString::Printf(TEXT("{\"id\":%lld,\"done\":%d,\"total\":%d,\"current\":\"%s\",\"finished\":%s,\"error\":\"%s\",\"unplaced\":%d,\"failed\":%s}"),
-		JobId, Done, Total, *RJEscape(Current), bFinished ? TEXT("true") : TEXT("false"), *RJEscape(Error), Report.Unplaced, *Failed);
+	// Warnings not sent yet, in order: [[asset, message], ...]. The final update sends the rest.
+	FString Issues = TEXT("[");
+	const int32 End = bFinished ? Report.Issues.Num() : FMath::Min(Report.Issues.Num(), SentIssues + 2000);
+	for (int32 I = SentIssues; I < End; ++I)
+	{
+		if (I > SentIssues) Issues += TEXT(",");
+		Issues += FString::Printf(TEXT("[\"%s\",\"%s\"]"), *RJEscape(Report.Issues[I].Key), *RJEscape(Report.Issues[I].Value));
+	}
+	Issues += TEXT("]");
+	SentIssues = End;
+	const FString Body = FString::Printf(TEXT("{\"id\":%lld,\"done\":%d,\"total\":%d,\"current\":\"%s\",\"finished\":%s,\"error\":\"%s\",\"unplaced\":%d,\"failed\":%s,\"issues\":%s}"),
+		JobId, Done, Total, *RJEscape(Current), bFinished ? TEXT("true") : TEXT("false"), *RJEscape(Error), Report.Unplaced, *Failed, *Issues);
 	if (bFinished)
 	{
 		FPrismClient::Get().PostJson(TEXT("/v1/jobs/progress"), Body, 10.f);

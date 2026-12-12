@@ -225,6 +225,10 @@ pub struct ExportJob {
     pub manifest: Option<PathBuf>,
     pub files_written: usize,
     pub failed: Vec<(String, String)>,
+    /// Import warnings by asset, `(asset package, message)`, reported by Refraction as it goes.
+    pub issues: Vec<(String, String)>,
+    /// The import log written when the job finished.
+    pub log_file: Option<PathBuf>,
     /// Imported by Refraction in the editor rather than written to disk.
     pub remote: bool,
 }
@@ -244,6 +248,8 @@ impl ExportJob {
             manifest: None,
             files_written: 0,
             failed: Vec::new(),
+            issues: Vec::new(),
+            log_file: None,
             remote: false,
         }
     }
@@ -263,8 +269,38 @@ impl ExportJob {
             manifest: None,
             files_written: 0,
             failed: Vec::new(),
+            issues: Vec::new(),
+            log_file: None,
             remote: true,
         }
+    }
+
+    /// Assets with at least one warning, and assets that failed.
+    pub fn issue_assets(&self) -> (usize, usize) {
+        let warned: HashSet<&str> = self.issues.iter().map(|(a, _)| a.as_str()).collect();
+        let failed: HashSet<&str> = self.failed.iter().map(|(a, _)| a.as_str()).collect();
+        (warned.difference(&failed).count(), failed.len())
+    }
+
+    /// Plain-text import log: failures first, then warnings grouped by asset.
+    pub fn log_text(&self) -> String {
+        let mut out = format!("{}  ·  {}\n{} asset(s) imported, {} failed, {} warning(s)\n", self.name, self.profile, self.done, self.failed.len(), self.issues.len());
+        if !self.failed.is_empty() {
+            out.push_str("\nFAILED\n");
+            for (asset, err) in &self.failed {
+                out.push_str(&format!("  {asset}\n      {err}\n"));
+            }
+        }
+        if !self.issues.is_empty() {
+            out.push_str("\nWARNINGS\n");
+            for (asset, messages) in group_issues(&self.issues) {
+                out.push_str(&format!("  {}\n", if asset.is_empty() { "(whole import)" } else { asset }));
+                for m in messages {
+                    out.push_str(&format!("      {m}\n"));
+                }
+            }
+        }
+        out
     }
 
     pub fn progress(&self) -> f32 {
@@ -273,6 +309,20 @@ impl ExportJob {
 }
 
 pub type JobHandle = Arc<Mutex<ExportJob>>;
+
+/// Issues grouped by asset, assets in the order they first reported something.
+pub fn group_issues(issues: &[(String, String)]) -> Vec<(&str, Vec<&str>)> {
+    let mut order: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (asset, msg) in issues {
+        let i = *at.entry(asset.as_str()).or_insert_with(|| {
+            order.push((asset.as_str(), Vec::new()));
+            order.len() - 1
+        });
+        order[i].1.push(msg.as_str());
+    }
+    order
+}
 
 pub fn profile_export_dir(root: &str, profile: &str) -> PathBuf {
     let safe: String = profile
@@ -391,5 +441,21 @@ mod tests {
     fn export_dir_is_sanitized() {
         let p = profile_export_dir("/x", "My:Game/1");
         assert!(p.ends_with("My_Game_1"));
+    }
+
+    #[test]
+    fn import_log_groups_by_asset() {
+        let mut j = ExportJob::remote("Test", "Profile", 3);
+        j.failed.push(("/Game/B".into(), "Fetch failed".into()));
+        j.issues.push(("/Game/A".into(), "first".into()));
+        j.issues.push(("/Game/B".into(), "other".into()));
+        j.issues.push(("/Game/A".into(), "second".into()));
+        let groups = group_issues(&j.issues);
+        assert_eq!(groups, vec![("/Game/A", vec!["first", "second"]), ("/Game/B", vec!["other"])]);
+        // B failed, so only A counts as warned.
+        assert_eq!(j.issue_assets(), (1, 1));
+        let text = j.log_text();
+        assert!(text.contains("FAILED\n  /Game/B\n      Fetch failed"));
+        assert!(text.contains("  /Game/A\n      first\n      second\n"));
     }
 }

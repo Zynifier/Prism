@@ -15,6 +15,7 @@ enum HomeAction {
     Unload,
     Browse,
     ClearJobs,
+    ShowLog(crate::jobs::JobHandle),
 }
 
 impl PrismApp {
@@ -171,6 +172,24 @@ impl PrismApp {
                                     }
                                 };
                                 ui.add(egui::Label::new(RichText::new(detail).size(11.0).color(pal.text_dim)).truncate());
+                                let (warned, failed) = j.issue_assets();
+                                let finished_clean = j.state != JobState::Running && warned == 0 && failed == 0;
+                                if warned > 0 || failed > 0 || finished_clean {
+                                    ui.horizontal(|ui| {
+                                        if failed > 0 {
+                                            ui.label(RichText::new(format!("✖ {failed} failed")).size(11.0).color(pal.danger));
+                                        }
+                                        if warned > 0 {
+                                            ui.label(RichText::new(format!("⚠ {warned} with warnings")).size(11.0).color(pal.warning));
+                                        }
+                                        if finished_clean {
+                                            ui.label(RichText::new("✔ No problems").size(11.0).color(pal.success));
+                                        }
+                                        if ui.add(egui::Button::new(RichText::new("View log").size(11.0).color(pal.accent)).frame(false)).clicked() {
+                                            action = HomeAction::ShowLog(job.clone());
+                                        }
+                                    });
+                                }
                                 ui.add_space(6.0);
                             }
                         });
@@ -245,7 +264,13 @@ impl PrismApp {
             }
             HomeAction::Unload => self.unload(),
             HomeAction::Browse => self.go(Page::Browser),
-            HomeAction::ClearJobs => self.jobs.retain(|j| j.lock().unwrap().state == JobState::Running),
+            HomeAction::ClearJobs => {
+                self.jobs.retain(|j| j.lock().unwrap().state == JobState::Running);
+                if self.log_view.as_ref().is_some_and(|v| !self.jobs.iter().any(|j| std::sync::Arc::ptr_eq(j, &v.job))) {
+                    self.log_view = None;
+                }
+            }
+            HomeAction::ShowLog(job) => self.log_view = Some(crate::ui::import_log::LogView::new(job)),
         }
     }
 }

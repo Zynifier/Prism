@@ -69,6 +69,8 @@ pub struct PrismApp {
     pub game: Option<Game>,
     pub loading: Option<Loading>,
     pub jobs: Vec<JobHandle>,
+    /// The import log window, when open.
+    pub log_view: Option<crate::ui::import_log::LogView>,
     pub page: Page,
     page_changed_at: f64,
     pub browser: BrowserState,
@@ -137,6 +139,7 @@ impl PrismApp {
             game: None,
             loading: None,
             jobs: Vec::new(),
+            log_view: None,
             page: Page::Home,
             page_changed_at: -10.0,
             browser: BrowserState::default(),
@@ -757,6 +760,7 @@ impl eframe::App for PrismApp {
             .response
             .rect;
         egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| self.page(ui));
+        self.import_log_window(&ctx);
 
         // Panel tints, rounded where they meet the window corners.
         let top = CornerRadius { nw: r, ne: r, sw: 0, se: 0 };

@@ -444,6 +444,13 @@ fn apply_progress(state: &State, v: &Value) {
             j.failed.push((path, err));
         }
     }
+    if let Some(issues) = v.get("issues").and_then(Value::as_array) {
+        for f in issues {
+            let asset = f.get(0).and_then(Value::as_str).unwrap_or_default().to_string();
+            let msg = f.get(1).and_then(Value::as_str).unwrap_or_default().to_string();
+            j.issues.push((asset, msg));
+        }
+    }
     if let Some(n) = v.get("unplaced").and_then(Value::as_u64) {
         j.files_written = n as usize;
     }
@@ -455,9 +462,29 @@ fn apply_progress(state: &State, v: &Value) {
             _ if !j.failed.is_empty() => JobState::Failed(format!("{} asset(s) failed", j.failed.len())),
             _ => JobState::Done,
         };
+        j.log_file = write_import_log(&j);
     }
     drop(j);
     state.ctx.request_repaint();
+}
+
+/// Saves a finished import's log under `<data dir>/import-logs`, keeping the newest 50.
+fn write_import_log(j: &ExportJob) -> Option<std::path::PathBuf> {
+    let dir = data_dir().join("import-logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let safe: String = j.name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(60).collect();
+    let path = dir.join(format!("{stamp}-{safe}.log"));
+    std::fs::write(&path, j.log_text()).ok()?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut logs: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")).collect();
+        logs.sort();
+        let excess = logs.len().saturating_sub(50);
+        for old in &logs[..excess] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Some(path)
 }
 
 #[cfg(test)]

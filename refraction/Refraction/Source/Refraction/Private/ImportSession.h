@@ -152,6 +152,8 @@ struct FImportReport
 	TArray<TPair<FString, FString>> Failed;
 	TArray<FString> Warnings;
 	TSet<FString> UnplacedNames; // "Class.Property" pairs, reported once
+	/** Warnings by asset, sent to Prism's import log: (asset package, message). */
+	TArray<TPair<FString, FString>> Issues;
 };
 
 /**
@@ -236,6 +238,11 @@ private:
 	TSet<FString> PendingTargets;        // lower-case target packages this run will import
 	TSet<FPackageImport*> RetryPackages; // referenced a package imported after them
 	TSet<FString> ReportedMissing;
+	/** Package whose import is running, for warnings that do not name their asset. */
+	FString ActiveAsset;
+	/** Issues already sent to Prism with a progress update. */
+	int32 SentIssues = 0;
+	TSet<FString> IssueKeys;
 	bool bRetrying = false;
 	TMap<FString, TArray<FString>> SuperChains;
 	int64 JobId = 0;

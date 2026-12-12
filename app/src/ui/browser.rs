@@ -272,7 +272,7 @@ impl PrismApp {
                 widgets::detail_field(ui, &pal, "Path", path, false);
                 widgets::detail_field(ui, &pal, "Package path", &ue, false);
                 widgets::detail_field(ui, &pal, "Redirected path", &redirected, redirected != ue);
-                widgets::detail_field(ui, &pal, "Size", &human_size(index.files[f as usize].size), false);
+                widgets::detail_field(ui, &pal, "Size", &human_size(index.files[f as usize].shown_size), false);
                 if let Some(Info::Ready(v)) = info {
                     if let Some(c) = v["compression"].as_str().filter(|c| !c.is_empty() && *c != "None") {
                         widgets::detail_field(ui, &pal, "Compression", c, false);
@@ -616,7 +616,7 @@ fn asset_list(ui: &mut Ui, pal: &Palette, index: &FileIndex, state: &mut Browser
                     painter.text(pos2(name_rect.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, dir, FontId::proportional(11.0), pal.text_dim);
                 }
                 ui.painter().text(pos2(type_x, rect.center().y), Align2::LEFT_CENTER, ext.to_uppercase(), FontId::proportional(11.5), pal.text_dim);
-                ui.painter().text(pos2(size_x, rect.center().y), Align2::RIGHT_CENTER, human_size(index.files[id as usize].size), FontId::proportional(11.5), pal.text_dim);
+                ui.painter().text(pos2(size_x, rect.center().y), Align2::RIGHT_CENTER, human_size(index.files[id as usize].shown_size), FontId::proportional(11.5), pal.text_dim);
             }
 
             if resp.clicked() {

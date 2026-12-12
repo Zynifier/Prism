@@ -14,7 +14,14 @@ pub struct FileEntry {
     name_off: u16,
     pub dir: u32,
     pub size: u64,
+    /// Size shown in the browser: a package with its companion files (.uexp, .ubulk, ...).
+    pub shown_size: u64,
+    /// Left out of folder listings and search: a package's companion file, or a second copy of a path.
+    pub hidden: bool,
 }
+
+/// Files that are part of a package rather than assets of their own.
+const COMPANION_EXTS: [&str; 3] = ["uexp", "ubulk", "uptnl"];
 
 #[derive(Debug)]
 pub struct Dir {
@@ -64,21 +71,64 @@ impl FileIndex {
                 None => ("", 0),
             };
             let dir = Self::ensure_dir(&mut dirs, &mut dir_lookup, dir_path);
-            let id = files.len() as u32;
-            dirs[dir as usize].files.push(id);
-            files.push(FileEntry { start, len: path.len() as u32, name_off, dir, size });
-            total_size += size;
+            files.push(FileEntry { start, len: path.len() as u32, name_off, dir, size, shown_size: size, hidden: false });
         }
 
         let lower = buf.to_ascii_lowercase();
+        let lower_of = |e: &FileEntry| &lower[e.start as usize..(e.start + e.len) as usize];
         let mut by_path: Vec<u32> = (0..files.len() as u32).collect();
-        by_path.sort_unstable_by(|&a, &b| {
-            let (ea, eb) = (&files[a as usize], &files[b as usize]);
-            lower[ea.start as usize..(ea.start + ea.len) as usize].cmp(&lower[eb.start as usize..(eb.start + eb.len) as usize])
+        // Stable, so the first listed copy of a path comes first.
+        by_path.sort_by(|&a, &b| lower_of(&files[a as usize]).cmp(lower_of(&files[b as usize])));
+        // A path listed twice (the same file in several containers) is one file.
+        let mut dupes = Vec::new();
+        by_path.dedup_by(|b, a| {
+            let same = lower_of(&files[*a as usize]) == lower_of(&files[*b as usize]);
+            if same {
+                dupes.push(*b);
+            }
+            same
         });
-        let mut index = Self { buf, lower, by_path, files, dirs, total_size };
+        for id in dupes {
+            files[id as usize].hidden = true;
+        }
+        let mut index = Self { buf, lower, by_path, files, dirs, total_size: 0 };
+        index.fold_companions();
+        for id in 0..index.files.len() as u32 {
+            let e = index.files[id as usize];
+            if !e.hidden {
+                index.dirs[e.dir as usize].files.push(id);
+                total_size += e.shown_size;
+            }
+        }
+        index.total_size = total_size;
         index.sort_and_count();
         index
+    }
+
+    /// Hides each package's companion files (`.uexp`, `.ubulk`, IoStore optional `.o.*` segments)
+    /// and counts their size towards the package. A companion without its package stays listed.
+    fn fold_companions(&mut self) {
+        for id in 0..self.files.len() as u32 {
+            if self.files[id as usize].hidden {
+                continue;
+            }
+            let lower = self.lower_path(id);
+            let Some(dot) = lower.rfind('.') else { continue };
+            let (base, ext) = (&lower[..dot], &lower[dot + 1..]);
+            // "X.m.ubulk" is memory-mapped bulk data, "X.o.*" an IoStore optional segment.
+            let base = base.strip_suffix(".m").unwrap_or(base);
+            let optional = base.ends_with(".o");
+            if !COMPANION_EXTS.contains(&ext) && !optional {
+                continue;
+            }
+            let base = base.strip_suffix(".o").unwrap_or(base);
+            let package = [format!("{base}.uasset"), format!("{base}.umap")].iter().find_map(|p| self.find_file(p)).filter(|&p| p != id);
+            if let Some(package) = package {
+                let size = self.files[id as usize].size;
+                self.files[package as usize].shown_size += size;
+                self.files[id as usize].hidden = true;
+            }
+        }
     }
 
     fn ensure_dir(dirs: &mut Vec<Dir>, lookup: &mut HashMap<String, u32>, path: &str) -> u32 {
@@ -180,6 +230,9 @@ impl FileIndex {
         }
         let mut out = Vec::new();
         for (i, e) in self.files.iter().enumerate() {
+            if e.hidden {
+                continue;
+            }
             let hay = &self.lower[e.start as usize..(e.start + e.len) as usize];
             if terms.iter().all(|t| hay.contains(t.as_str())) {
                 if out.len() >= limit {
@@ -234,5 +287,25 @@ mod tests {
         assert_eq!(idx.total_size, 18);
         assert_eq!(idx.find_file("g/content/A.UASSET").map(|f| idx.name(f)), Some("A.uasset"));
         assert_eq!(idx.files_with_prefix("G/CONTENT/").count(), 3);
+    }
+
+    #[test]
+    fn companions_and_duplicates_are_folded() {
+        let idx = FileIndex::build(
+            "G/Content/A.uasset\t10\nG/Content/A.uexp\t20\nG/Content/A.ubulk\t30\nG/Content/A.m.ubulk\t1\n\
+             G/Content/A.o.uasset\t2\nG/Content/M.umap\t5\nG/Content/M.uexp\t6\nG/Content/Lone.uexp\t7\n\
+             G/Content/A.uasset\t10\nG/Config.ini\t3\n"
+                .into(),
+        );
+        let content = idx.find_dir("G/Content").unwrap();
+        let names: Vec<&str> = idx.dirs[content as usize].files.iter().map(|&f| idx.name(f)).collect();
+        assert_eq!(names, ["A.uasset", "Lone.uexp", "M.umap"]);
+        let a = idx.find_file("G/Content/A.uasset").unwrap();
+        assert_eq!(idx.files[a as usize].shown_size, 10 + 20 + 30 + 1 + 2);
+        assert_eq!(idx.files[idx.find_file("G/Content/M.umap").unwrap() as usize].shown_size, 11);
+        // Companions stay findable for exports.
+        assert!(idx.find_file("G/Content/A.uexp").is_some());
+        assert_eq!(idx.search("content/a", 10).0.len(), 1);
+        assert_eq!(idx.dirs[ROOT as usize].total_files, 4);
     }
 }
