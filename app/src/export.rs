@@ -19,10 +19,16 @@ fn find(game: &GameContext, path: &str) -> Result<u32, String> {
 
 /// The package files a package references (imports and soft references).
 pub fn package_refs(game: &GameContext, bridge: &Bridge, file: u32) -> Vec<u32> {
+    package_refs_and_parents(game, bridge, file).0
+}
+
+/// A package's references, and separately the packages of its Blueprint parent classes
+/// (hard dependencies: a Blueprint cannot be rebuilt without its parent).
+pub fn package_refs_and_parents(game: &GameContext, bridge: &Bridge, file: u32) -> (Vec<u32>, Vec<u32>) {
     let ask = json!({ "op": "package_refs", "path": game.index.path(file) });
     match bridge.request(&ask.to_string()).ok().and_then(|frame| parse_frame(&frame).map(|(h, _)| h)) {
-        Some(refs) => game.references(&refs),
-        None => Vec::new(),
+        Some(refs) => (game.references(&refs), game.references(&json!({ "names": refs["parents"] }))),
+        None => (Vec::new(), Vec::new()),
     }
 }
 

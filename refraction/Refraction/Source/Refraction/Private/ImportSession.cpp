@@ -323,6 +323,9 @@ UObject* FImportSession::ResolveReference(FRJ Ref, FPackageImport* Current, UCla
 		if (!Result && !Leaf.IsEmpty())
 		{
 			Result = FindFirstObject<UObject>(*Leaf, EFindFirstObjectOptions::NativeFirst);
+			// A native type this engine renamed.
+			const FString Renamed = Settings.MapClass(Leaf);
+			if (!Result && Renamed != Leaf) Result = FindFirstObject<UObject>(*Renamed, EFindFirstObjectOptions::NativeFirst);
 		}
 	}
 	else
@@ -453,7 +456,10 @@ UClass* FImportSession::ResolveClass(const FString& ClassRef, FPackageImport* Cu
 			if (UClass* Parent = Cast<UClass>(ResolveReference(Super, Current, UClass::StaticClass()))) Result = Parent;
 		}
 	}
-	ClassCache.Add(Name, Result);
+	// A Blueprint class not found yet can still appear: its Blueprint is compiled later in this
+	// job, or the class is asked for while its own package is being built. Only native and
+	// found classes are remembered.
+	if (Result || !bGenerated) ClassCache.Add(Name, Result);
 	return Result ? Result : Infer();
 }
 

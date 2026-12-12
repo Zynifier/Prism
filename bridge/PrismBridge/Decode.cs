@@ -219,9 +219,25 @@ public static unsafe partial class Bridge
         var file = PackageFile(ReqPath(req));
         var names = new JArray();
         var paths = new JArray();
+        var parents = new JArray();
         try
         {
             var package = Provider.LoadPackage(file);
+            // A Blueprint cannot be rebuilt without its parent class, so that package is a hard
+            // dependency, followed however deep the crawl goes. The class is "<Package>_C".
+            try
+            {
+                var shortName = package.Name[(package.Name.LastIndexOf('/') + 1)..];
+                var index = package.GetExportIndex(shortName + "_C", StringComparison.OrdinalIgnoreCase);
+                if (index >= 0 && package.ExportsLazy[index].Value is UStruct cls
+                    && cls.SuperStruct?.ResolvedObject?.GetPathName() is { } super
+                    && !super.StartsWith("/Script/", StringComparison.OrdinalIgnoreCase))
+                {
+                    var dot = super.IndexOf('.');
+                    parents.Add(dot > 0 ? super[..dot] : super);
+                }
+            }
+            catch (Exception) { }
             IEnumerable<string> imports = package switch
             {
                 CUE4Parse.UE4.Assets.Package legacy => legacy.ImportMap
@@ -252,6 +268,7 @@ public static unsafe partial class Bridge
         var frame = new Frame();
         frame.Header["names"] = names;
         frame.Header["paths"] = paths;
+        frame.Header["parents"] = parents;
         return frame;
     }
 

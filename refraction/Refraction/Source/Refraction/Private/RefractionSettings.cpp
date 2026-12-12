@@ -162,6 +162,10 @@ FString FRefractionSettings::MapClass(const FString& Name) const
 	// Classes this engine replaced with another kind of asset that the builders rebuild.
 	static const TMap<FString, FString> Replaced = {
 		{ TEXT("CameraAnim"), TEXT("CameraAnimationSequence") }, // Matinee camera animation
+		// CommonUI types renamed since UE4.
+		{ TEXT("CommonInputActionData"), TEXT("CommonInputActionDataBase") },
+		{ TEXT("CommonActivatablePanel"), TEXT("CommonActivatableWidget") },
+		{ TEXT("CommonButton"), TEXT("CommonButtonBase") },
 	};
 	if (const FString* To = Replaced.Find(Name)) return *To;
 	return Name;

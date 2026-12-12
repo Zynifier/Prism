@@ -267,8 +267,9 @@ impl GameContext {
     }
 
     /// The dependency closure of the requested packages, dependencies before dependents.
-    /// `refs_of` lists a package file's references (see `references`).
-    pub fn resolve(&self, req: &Value, mut refs_of: impl FnMut(u32) -> Vec<u32>) -> Value {
+    /// `refs_of` lists a package file's references (see `references`) and, apart, its hard
+    /// dependencies (Blueprint parent classes), which are followed past `depth`.
+    pub fn resolve(&self, req: &Value, mut refs_of: impl FnMut(u32) -> (Vec<u32>, Vec<u32>)) -> Value {
         let roots: Vec<&str> = req["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| !p.trim().is_empty()).collect();
         let depth = req["depth"].as_u64().unwrap_or(0);
         let skip: Vec<String> =
@@ -289,8 +290,11 @@ impl GameContext {
             // Iterative DFS so deep chains cannot overflow the stack.
             let mut stack: Vec<(u32, u64, Option<std::vec::IntoIter<u32>>)> = vec![(root_id, 0, None)];
             while let Some((file, level, mut refs)) = stack.pop() {
-                if refs.is_none() && level < depth {
-                    refs = Some(refs_of(file).into_iter());
+                if refs.is_none() {
+                    let (all, parents) = refs_of(file);
+                    // Parents first, so a Blueprint's parent is built before it.
+                    let list: Vec<u32> = if level < depth { parents.into_iter().chain(all).collect() } else { parents };
+                    refs = Some(list.into_iter());
                 }
                 let mut next = None;
                 if let Some(it) = refs.as_mut() {
@@ -358,11 +362,24 @@ mod tests {
         let id = |p: &str| g.package_file(p).unwrap();
         let (a, b, c) = (id("/Game/A"), id("/Game/B"), id("/Game/C"));
         let graph: HashMap<u32, Vec<u32>> = HashMap::from([(a, vec![b, c]), (b, vec![a, c]), (c, vec![])]);
-        let r = g.resolve(&json!({ "paths": ["/Game/A", "/Game/Nope"], "depth": 10 }), |f| graph.get(&f).cloned().unwrap_or_default());
+        let r = g.resolve(&json!({ "paths": ["/Game/A", "/Game/Nope"], "depth": 10 }), |f| (graph.get(&f).cloned().unwrap_or_default(), Vec::new()));
         let order: Vec<&str> = r["packages"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
         assert_eq!(order, ["FortniteGame/Content/C", "FortniteGame/Content/B", "FortniteGame/Content/A"]);
         assert_eq!(r["missing"], json!(["/Game/Nope"]));
-        let shallow = g.resolve(&json!({ "paths": ["/Game/A"] }), |f| graph.get(&f).cloned().unwrap_or_default());
+        let shallow = g.resolve(&json!({ "paths": ["/Game/A"] }), |f| (graph.get(&f).cloned().unwrap_or_default(), Vec::new()));
         assert_eq!(shallow["packages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn follows_blueprint_parents_past_depth() {
+        let g = game();
+        let id = |p: &str| g.package_file(p).unwrap();
+        let (a, b, c) = (id("/Game/A"), id("/Game/B"), id("/Game/C"));
+        // A's parent is B, whose parent is C; A also references C plainly.
+        let parents: HashMap<u32, Vec<u32>> = HashMap::from([(a, vec![b]), (b, vec![c])]);
+        let refs_of = |f: u32| (if f == a { vec![c] } else { Vec::new() }, parents.get(&f).cloned().unwrap_or_default());
+        let r = g.resolve(&json!({ "paths": ["/Game/A"], "depth": 0 }), refs_of);
+        let order: Vec<&str> = r["packages"].as_array().unwrap().iter().map(|p| p["path"].as_str().unwrap()).collect();
+        assert_eq!(order, ["FortniteGame/Content/C", "FortniteGame/Content/B", "FortniteGame/Content/A"]);
     }
 }

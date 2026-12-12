@@ -418,7 +418,7 @@ fn answer(game: &GameContext, bridge: &Bridge, body: &str) -> Result<Vec<u8>, St
         "folder" => game.folder(&req),
         "class" => game.class_chain(&req),
         "schema" => game.schema(&req),
-        "resolve" => game.resolve(&req, |file| crate::export::package_refs(game, bridge, file)),
+        "resolve" => game.resolve(&req, |file| crate::export::package_refs_and_parents(game, bridge, file)),
         _ => return bridge.request(body).and_then(crate::companion::merge_frame),
     };
     Ok(crate::game::header_frame(&header))
