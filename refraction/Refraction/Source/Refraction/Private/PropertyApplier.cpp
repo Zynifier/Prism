@@ -53,8 +53,12 @@ namespace Refraction
 		{
 			TMap<FString, FProperty*> Map;
 		};
+		// Only native types are cached: a Blueprint class or user-defined struct is rebuilt when
+		// it compiles, freeing its properties, and its address can be reused by a new type.
 		static TMap<const UStruct*, TSharedPtr<FCache>> Caches;
-		TSharedPtr<FCache>& Cache = Caches.FindOrAdd(Struct);
+		const bool bNative = Struct->GetOutermost()->HasAnyPackageFlags(PKG_CompiledIn);
+		TSharedPtr<FCache> Local;
+		TSharedPtr<FCache>& Cache = bNative ? Caches.FindOrAdd(Struct) : Local;
 		if (!Cache)
 		{
 			Cache = MakeShared<FCache>();

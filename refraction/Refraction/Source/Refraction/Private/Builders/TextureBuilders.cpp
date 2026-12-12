@@ -80,8 +80,15 @@ namespace
 			}
 			const FRJ H = Frame->Head();
 			const int32 Width = (int32)H.GetInt(TEXT("width"));
-			const int32 Height = (int32)H.GetInt(TEXT("height"));
-			const int32 Slices = FMath::Max<int32>(1, (int32)H.GetInt(TEXT("slices"), 1));
+			int32 Height = (int32)H.GetInt(TEXT("height"));
+			int32 Slices = FMath::Max<int32>(1, (int32)H.GetInt(TEXT("slices"), 1));
+			// A cube sent as one vertical strip of six faces: the same bytes as six square slices.
+			// Cube faces must be square; anything else overflows the GPU upload.
+			if (Texture->IsA<UTextureCube>() && Height == Width * 6)
+			{
+				Height = Width;
+				Slices = 6;
+			}
 			int32 Bpp = 4;
 			const ETextureSourceFormat Format = SourceFormat(H.GetString(TEXT("format")), Bpp);
 			const TArrayView<const uint8> Pixels = Frame->Range(H.Get(TEXT("data")));
@@ -98,6 +105,11 @@ namespace
 			if (NumSlices > Slices)
 			{
 				Ctx.Warn(TEXT("cube map has fewer than six faces"));
+				return false;
+			}
+			if (Texture->IsA<UTextureCube>() && Width != Height)
+			{
+				Ctx.Warn(FString::Printf(TEXT("cube map faces are %dx%d; they must be square"), Width, Height));
 				return false;
 			}
 			QuiesceTexture(Texture);

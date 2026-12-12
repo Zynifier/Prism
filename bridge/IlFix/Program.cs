@@ -54,10 +54,11 @@ foreach (var method in type.Methods)
 var switches = AddDistanceFieldSwitch(module);
 var aligned = AlignInstanceDataToBulkSize(module);
 var cloth = AddLegacyClothSectionSwitch(module);
+var syncHandles = OpenHandlesSynchronously(module);
 
 Directory.CreateDirectory(Path.GetDirectoryName(output)!);
 assembly.Write(output);
-Console.WriteLine($"IlFix: {patched} delegate target(s) rewritten, {switches} static mesh version check(s) switchable, {aligned} bulk record reader(s) aligned, {cloth} cloth section check(s) switchable in {Path.GetFileName(input)}");
+Console.WriteLine($"IlFix: {patched} delegate target(s) rewritten, {switches} static mesh version check(s) switchable, {aligned} bulk record reader(s) aligned, {cloth} cloth section check(s) switchable, {syncHandles} file handle(s) opened for synchronous reads in {Path.GetFileName(input)}");
 return 0;
 
 // Walks up the base types to the method that introduced the virtual slot.
@@ -264,3 +265,37 @@ static int LocalIndex(Instruction i, MethodDefinition m) => i.OpCode.Code switch
 
 static bool IsGameGetter(Instruction ins) =>
     (ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call) && ins.Operand is MethodReference { Name: "get_Game" };
+
+// Game files are opened with FileOptions.Asynchronous and then read with synchronous
+// RandomAccess.Read from many threads at once. Each such read on an asynchronous handle goes
+// through the thread pool's I/O completion port, and under load a completion can arrive for an
+// overlapped structure that was already freed: "'overlapped' has already been freed", which ends
+// the process. A handle opened for synchronous I/O reads at an offset without any of that, is
+// just as safe to share between threads, and still serves RandomAccess.ReadAsync.
+static int OpenHandlesSynchronously(ModuleDefinition module)
+{
+    const int Asynchronous = 0x40000000;
+    int count = 0;
+    foreach (var type in module.GetTypes())
+    foreach (var method in type.Methods)
+    {
+        if (!method.HasBody) continue;
+        var ins = method.Body.Instructions;
+        for (int i = 0; i < ins.Count; i++)
+        {
+            if (ins[i].Operand is not MethodReference r || r.Name != "OpenHandle" || r.DeclaringType.FullName != "System.IO.File") continue;
+            // Arguments: path, mode, access, share, options, preallocationSize. The options constant
+            // sits just before the preallocation size (ldc.i4.0; conv.i8).
+            for (int j = i - 1; j >= Math.Max(0, i - 4); j--)
+            {
+                if (ins[j].OpCode == OpCodes.Ldc_I4 && ins[j].Operand is int options && (options & Asynchronous) != 0)
+                {
+                    ins[j].Operand = options & ~Asynchronous;
+                    count++;
+                    break;
+                }
+            }
+        }
+    }
+    return count;
+}

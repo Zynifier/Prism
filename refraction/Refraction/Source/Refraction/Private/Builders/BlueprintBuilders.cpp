@@ -72,7 +72,8 @@ namespace
 		return Out;
 	}
 
-	bool IsParam(const FRJ& P) { return P.GetString(TEXT("PropertyFlags")).Contains(TEXT("Parm")); }
+	// "__WorldContext" is added by the editor itself for functions that take a world context.
+	bool IsParam(const FRJ& P) { return P.GetString(TEXT("PropertyFlags")).Contains(TEXT("Parm")) && P.GetString(TEXT("Name")) != TEXT("__WorldContext"); }
 	bool IsOutput(const FRJ& P)
 	{
 		const FString F = P.GetString(TEXT("PropertyFlags"));
@@ -395,7 +396,10 @@ namespace
 				}
 				CDO->MarkPackageDirty();
 			}
-			FAssetRegistryModule::AssetCreated(BP);
+			// The registry reads the class's defaults object; a class whose compile left none
+			// (a failed widget compile) is registered when the package is saved instead.
+			if (BP->GeneratedClass && BP->GeneratedClass->GetDefaultObject(false)) FAssetRegistryModule::AssetCreated(BP);
+			else Ctx.Warn(TEXT("the Blueprint did not compile to a usable class; open it to see the errors"));
 			BP->MarkPackageDirty();
 		}
 

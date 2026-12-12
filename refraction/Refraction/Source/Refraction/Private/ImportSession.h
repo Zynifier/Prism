@@ -268,6 +268,7 @@ private:
 	bool FinishRun(bool bBlock);
 
 	TSharedPtr<FPackageImport> FetchPackage(const FString& Source, bool bIsMap) const;
+	void PreloadReferences(const FPackageImport& Pkg);
 	bool ImportPackage(FPackageImport& Pkg);
 	bool CreateSlot(FPackageImport& Pkg, int32 Index);
 	void RegisterExisting(FPackageImport& Pkg);

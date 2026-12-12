@@ -8,6 +8,9 @@
 #include "UObject/UObjectHash.h"
 #include "UObject/UObjectIterator.h"
 #include "UObject/SavePackage.h"
+#include "Misc/PackageName.h"
+#include "UObject/Linker.h"
+#include "Engine/World.h"
 #include "PackageTools.h"
 
 #define LOCTEXT_NAMESPACE "Refraction"
@@ -562,9 +565,50 @@ bool FImportSession::CreateSlot(FPackageImport& Pkg, int32 Index)
 	return Slot.Object != nullptr;
 }
 
+/** Every "ObjectPath" string under `V`. */
+static void CollectObjectPaths(FRJ V, TSet<FString>& Out)
+{
+	if (V.IsObject())
+	{
+		for (int32 I = 0; I < V.Num(); ++I)
+		{
+			if (V.KeyAt(I) == TEXT("ObjectPath") && V.At(I).IsString()) Out.Add(V.At(I).Str());
+			else CollectObjectPaths(V.At(I), Out);
+		}
+	}
+	else if (V.IsArray())
+	{
+		for (int32 I = 0; I < V.Num(); ++I) CollectObjectPaths(V.At(I), Out);
+	}
+}
+
+void FImportSession::PreloadReferences(const FPackageImport& Pkg)
+{
+	// Loading a Blueprint compiles it, which can replace classes and structs in use. Loading the
+	// project packages this one refers to now, before it is built, keeps that from happening
+	// while its properties are being applied.
+	TSet<FString> Paths;
+	CollectObjectPaths(Pkg.Exports, Paths);
+	TSet<FString> Done;
+	for (const FString& ObjectPath : Paths)
+	{
+		FString PackagePath;
+		int32 Index;
+		SplitObjectPath(ObjectPath, PackagePath, Index);
+		if (PackagePath.IsEmpty() || PackagePath.StartsWith(TEXT("/Script/")) || PathKey(PackagePath) == PathKey(Pkg.SourcePath)) continue;
+		const FString Target = Settings.TargetPackage(PackagePath);
+		if (Target.IsEmpty() || Done.Contains(Target)) continue;
+		Done.Add(Target);
+		// Packages still to come in this job are built from the game data, not loaded.
+		if (PendingTargets.Contains(Target.ToLower()) || ::FindPackage(nullptr, *Target)) continue;
+		if (PackageInProject(Target)) LoadPackage(nullptr, *Target, LOAD_NoWarn | LOAD_Quiet);
+	}
+}
+
 bool FImportSession::ImportPackage(FPackageImport& Pkg)
 {
 	TGuardValue<FString> Active(ActiveAsset, Pkg.TargetPath);
+	PreloadReferences(Pkg);
 	Pkg.Package = CreatePackage(*Pkg.TargetPath);
 	if (!Pkg.Package) return false;
 	Pkg.Package->FullyLoad();
@@ -749,12 +793,20 @@ void FImportSession::PostProgress(int32 Done, int32 Total, const FString& Curren
 void FImportSession::SaveAll()
 {
 	if (!Settings.bSaveOnImport || Settings.bKeepDirty || TouchedPackages.Num() == 0) return;
-	TArray<UPackage*> ToSave;
+	// Written directly rather than through the editor's save: that one renders a thumbnail for
+	// every asset, which is slow and crashes on some imported widgets and textures.
 	for (UPackage* P : TouchedPackages)
 	{
-		if (IsValid(P) && P->IsDirty()) ToSave.Add(P);
+		if (!IsValid(P) || !P->IsDirty()) continue;
+		UWorld* World = UWorld::FindWorldInPackage(P);
+		UObject* Asset = World ? World : P->FindAssetInPackage();
+		const FString File = FPackageName::LongPackageNameToFilename(P->GetName(), World ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension());
+		ResetLoadersForSave(P, *File);
+		FSavePackageArgs Args;
+		Args.TopLevelFlags = RF_Standalone;
+		Args.SaveFlags = SAVE_NoError;
+		if (!UPackage::SavePackage(P, Asset, *File, Args)) Warn(FString::Printf(TEXT("%s: could not be saved"), *P->GetName()));
 	}
-	if (!ToSave.IsEmpty()) UEditorLoadingAndSavingUtils::SavePackages(ToSave, true);
 }
 
 void FImportSession::AddReferencedObjects(FReferenceCollector& Collector)

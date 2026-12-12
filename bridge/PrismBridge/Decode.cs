@@ -381,7 +381,12 @@ public static unsafe partial class Bridge
                       ?? throw new InvalidDataException($"Could not decode {texture.Name} ({texture.Format}).");
 
         var (format, bpp, data) = ToSourceFormat(decoded);
-        var slice = decoded.Width * decoded.Height * bpp;
+        var width = decoded.Width;
+        var height = decoded.Height;
+        // CUE4Parse decodes a cube as one vertical strip of its six faces, which in memory is
+        // already the six faces back to back.
+        if (texture is UTextureCube && height == width * 6) height = width;
+        var slice = width * height * bpp;
         var slices = slice > 0 ? Math.Max(1, data.Length / slice) : 1;
 
         // A cube decoded as one face still needs six; arrays and volumes keep what decoded.
@@ -409,8 +414,8 @@ public static unsafe partial class Bridge
         frame.Header["name"] = texture.Name;
         frame.Header["class"] = texture.ExportType;
         frame.Header["format"] = format;
-        frame.Header["width"] = decoded.Width;
-        frame.Header["height"] = decoded.Height;
+        frame.Header["width"] = width;
+        frame.Header["height"] = height;
         frame.Header["slices"] = slices;
         frame.Header["sourcePixelFormat"] = texture.Format.ToString();
         frame.Header["data"] = new JArray(frame.Write(data.AsSpan(0, Math.Min(data.Length, slice * slices))), slice * slices);
