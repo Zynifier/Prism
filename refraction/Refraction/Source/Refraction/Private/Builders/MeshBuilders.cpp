@@ -10,6 +10,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshSocket.h"
 #include "Engine/SkeletalMesh.h"
+#include "AssetCompilingManager.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Animation/Skeleton.h"
 #include "Animation/MorphTarget.h"
@@ -407,6 +408,9 @@ namespace
 			const FPrismFrame* Frame = Ctx.Payload(TEXT("skeleton"));
 			if (!Frame) return false;
 
+			// Animations built against this skeleton may still be compressing on worker threads;
+			// changing its bone tree under them indexes past their bone arrays.
+			FAssetCompilingManager::Get().FinishAllCompilation();
 			// The bone tree is rebuilt from a throwaway mesh carrying the reference skeleton.
 			USkeletalMesh* Temp = NewObject<USkeletalMesh>(GetTransientPackage(), NAME_None, RF_Transient);
 			FReferenceSkeleton Ref;
@@ -618,6 +622,7 @@ namespace
 				{
 					if (Skeleton->GetReferenceSkeleton().FindBoneIndex(Ref.GetBoneName(B)) == INDEX_NONE)
 					{
+						FAssetCompilingManager::Get().FinishAllCompilation();
 						Skeleton->MergeAllBonesToBoneTree(Mesh, false);
 						break;
 					}

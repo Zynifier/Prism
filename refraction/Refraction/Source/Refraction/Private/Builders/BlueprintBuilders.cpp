@@ -25,6 +25,8 @@
 #include "K2Node_FunctionResult.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Event.h"
+#include "MovieSceneTrack.h"
+#include "MovieScene.h"
 #include "WidgetBlueprint.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetTree.h"
@@ -101,6 +103,51 @@ namespace
 	bool CanParentBlueprint(UClass* Parent)
 	{
 		return Parent && (FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent) || Parent->IsChildOf(UBlueprintFunctionLibrary::StaticClass()));
+	}
+
+	/** Removes null elements from an object's object arrays, and from object arrays one struct-array deep. */
+	int32 RemoveNullObjects(UObject* Object)
+	{
+		int32 Removed = 0;
+		auto Prune = [&Removed](FArrayProperty* Array, void* Container)
+		{
+			if (!CastField<FObjectPropertyBase>(Array->Inner)) return;
+			FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Container));
+			FObjectPropertyBase* Inner = CastFieldChecked<FObjectPropertyBase>(Array->Inner);
+			for (int32 I = Helper.Num() - 1; I >= 0; --I)
+			{
+				if (!Inner->GetObjectPropertyValue(Helper.GetRawPtr(I))) { Helper.RemoveValues(I); ++Removed; }
+			}
+		};
+		for (TFieldIterator<FArrayProperty> It(Object->GetClass()); It; ++It)
+		{
+			Prune(*It, Object);
+			if (FStructProperty* Struct = CastField<FStructProperty>(It->Inner))
+			{
+				FScriptArrayHelper Helper(*It, It->ContainerPtrToValuePtr<void>(Object));
+				for (int32 I = 0; I < Helper.Num(); ++I)
+				{
+					for (TFieldIterator<FArrayProperty> Field(Struct->Struct); Field; ++Field) Prune(*Field, Helper.GetRawPtr(I));
+				}
+			}
+		}
+		return Removed;
+	}
+
+	/**
+	 * Widget animations whose cooked tracks or sections have no UE5 class import with empty
+	 * slots, and the Blueprint compiler crashes duplicating such a movie scene.
+	 */
+	int32 RemoveNullSequenceEntries(UBlueprint* BP)
+	{
+		TArray<UObject*> Inner;
+		GetObjectsWithOuter(BP, Inner, true);
+		int32 Removed = 0;
+		for (UObject* O : Inner)
+		{
+			if (O->IsA<UMovieScene>() || O->IsA<UMovieSceneTrack>()) Removed += RemoveNullObjects(O);
+		}
+		return Removed;
 	}
 
 	class FBlueprintBuilder : public FRefractionBuilder
@@ -195,6 +242,13 @@ namespace
 			{
 				if (UClass* Interface = Cast<UClass>(Ctx.Session.ResolveReference(Interfaces[I].Get(TEXT("Class")), &Ctx.Package)))
 				{
+					// A reference that resolves to something other than an interface (a stand-in for a
+					// missing class) would assert in the Blueprint compiler.
+					if (!Interface->HasAnyClassFlags(CLASS_Interface))
+					{
+						Ctx.Warn(FString::Printf(TEXT("%s is not an interface here; it is not implemented"), *Interface->GetName()));
+						continue;
+					}
 					if (!BP->ParentClass->ImplementsInterface(Interface)) FBlueprintEditorUtils::ImplementNewInterface(BP, Interface->GetClassPathName());
 				}
 			}
@@ -289,6 +343,10 @@ namespace
 			UClass* Class = Cast<UClass>(Ctx.Object());
 			UBlueprint* BP = Class ? Cast<UBlueprint>(Class->ClassGeneratedBy) : nullptr;
 			if (!BP) return;
+			if (const int32 Removed = RemoveNullSequenceEntries(BP))
+			{
+				Ctx.Warn(FString::Printf(TEXT("%d animation track(s) or section(s) of classes UE5 does not have were left out"), Removed));
+			}
 			FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
 
 			// Anim graph: nodes bind to the variables the first compile created.

@@ -153,7 +153,9 @@ namespace
 			if (UVectorFieldStatic* Field = Cast<UVectorFieldStatic>(Ctx.Object()))
 			{
 				Field->UpdateCPUData(false);
-				Field->InitResource();
+				// A field imported over one that was already loaded has its resource from PostLoad.
+				if (Field->Resource) Field->PostEditChange(); // its edit path refreshes the resource
+				else Field->InitResource();
 			}
 		}
 	};
