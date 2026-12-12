@@ -32,7 +32,7 @@ public class Refraction : ModuleRules
 			"MovieScene", "MovieSceneTracks", "LevelSequence",
 			"Niagara", "NiagaraCore", "NiagaraEditor",
 			"MetasoundEngine", "MetasoundFrontend", "MetasoundEditor",
-			"ControlRig", "ControlRigDeveloper", "RigVM", "RigVMDeveloper",
+			"ControlRig", "ControlRigDeveloper", "ControlRigEditor", "RigVM", "RigVMDeveloper",
 			"Landscape", "Foliage",
 			"Json",
 		});

@@ -48,6 +48,7 @@ subobjects. Data that is not stored as properties gets a dedicated builder:
 | Sound waves, sound cues | PCM audio (Bink, Opus, Vorbis, ADPCM and RAD are decoded with the editor's own decoders), cue graphs |
 | Materials, material functions, instances, parameter collections | Full graph when editor data is present, with function calls refreshed from the functions they call and a marked reroute for any node this engine has no class for; otherwise a graph of every cached parameter wired to its output. Instances keep their Nanite override material and texture streaming data |
 | Blueprints, widget and animation blueprints | Parent class, variables, components, widget trees, class defaults, functions and event graphs rebuilt from the compiled script |
+| Control Rigs | Native Control Rig Blueprints with hierarchy, control settings, member variables and editable RigVM graphs rebuilt from compiled instructions |
 | Data tables, curve tables, string tables, user-defined structs and enums | Rows, curves, entries, members and defaults |
 | Niagara systems, emitters and scripts | Settings, renderers, parameters and the compiled script data; on UEFN builds also the script graphs, nodes, pins and module stacks |
 | Cascade particle systems, vector fields | Modules, including the distributions that cooking strips, and field data |
@@ -102,7 +103,7 @@ The Home page shows which source was used.
 
 ### Limits
 
-* **Cooked graphs.** Cooked games don't contain material, Niagara or Blueprint
+* **Cooked graphs.** Cooking strips material, Niagara, Blueprint and Control Rig
   editor graphs:
   * Materials without editor data get a parameter graph, not the authored one.
   * Niagara scripts are imported without their module stacks, except on UEFN
@@ -113,6 +114,12 @@ The Home page shows which source was used.
     nodes that then don't compile, are taken out; the import log lists what
     was left out per Blueprint. Node layout is generated, comments and
     reroutes are gone, and macros and collapsed graphs come back expanded.
+  * Control Rig graphs are rebuilt from RigVM instructions (the **Logic**
+    setting). The importer reconnects supported units and branches and restores
+    defaults from cooked registers. It generates the layout; it cannot recover
+    the original comments, collapsed graphs or other editor-only structure.
+    The import log reports unsupported instructions and missing units or links.
+    A graph that compiles is not a guarantee of identical animation.
   * Animation blueprint anim graphs are not rebuilt yet.
 * **Meshes without geometry.** A static mesh Prism cannot decode is reported as
   failed and saved with a placeholder box, so loading it later doesn't assert.

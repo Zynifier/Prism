@@ -128,6 +128,8 @@ public static unsafe partial class Bridge
             {
                 if (_installed) return;
                 Log.Logger = new LoggerConfiguration().MinimumLevel.Error().WriteTo.Sink(new FailureSink()).CreateLogger();
+                // CUE4Parse keeps the logger it saw when first used, so give it this one explicitly.
+                CUE4Parse.CUE4ParseLog.UseLogger(Log.Logger);
                 _installed = true;
             }
         }

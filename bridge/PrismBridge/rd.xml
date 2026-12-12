@@ -531,6 +531,30 @@
       <Type Name="CUE4Parse.UE4.Wwise.Plugins.Valve.CSteamAudioSpatializerFXParams+EIPLTransmissionType[]" Dynamic="Required All" />
       <Type Name="CUE4Parse.Utils.DictionarySize[]" Dynamic="Required All" />
       <Type Name="CUE4Parse.Utils.LzmaSpeed[]" Dynamic="Required All" />
+      <!-- JSON converters CUE4Parse instantiates per enum through [JsonConverter] attributes. -->
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.EArchetype,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.BinaryConfig.EConfigCacheType,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.EFaceWindingOrder,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.EGender,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.EMachineLearnedBehaviorOperationType,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.NavigationSystem.ENavMeshVersion,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Objects.UObject.EPackageFlags,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Objects.StructUtils.EPropertyBagContainerType,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Objects.StructUtils.EPropertyBagPropertyType,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Objects.UObject.EPropertyFlags,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.ERotationDirection,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.ERotationSequence,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.ERotationUnit,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.ETranslationUnit,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Verse.EVerseClassFlags,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Verse.UVerseFunction+EVerseFunctionFlags,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Wwise.EWwiseAssetDestroyOptions,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Wwise.EWwiseAudioNodeLoading,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Wwise.EWwiseEventDestroyOptions,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Wwise.EWwiseGroupType,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Wwise.EWwiseLanguageRequirement,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Wwise.EWwiseSoundBankType,CUE4Parse]]" Dynamic="Required All" />
+      <Type Name="CUE4Parse.EnumConverter`1[[CUE4Parse.UE4.Assets.Exports.Rig.FileVersion,CUE4Parse]]" Dynamic="Required All" />
     </Assembly>
     <Assembly Name="CUE4Parse-Conversion">
       <Type Name="CUE4Parse_Conversion.Dto.EMaterialTextureLayout[]" Dynamic="Required All" />

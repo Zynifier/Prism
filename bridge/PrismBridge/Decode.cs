@@ -192,7 +192,7 @@ public static unsafe partial class Bridge
     private static Frame PackageJson(JObject req)
     {
         var file = PackageFile(ReqPath(req));
-        var package = Provider.LoadPackage(file);
+        var package = ReadCookedPackage(file);
         // The cooked exports are read first, with the game's mappings, before any companion export.
         var json = JsonConvert.SerializeObject(Bridge.RuntimeExports(package), CompactJson);
         var frame = new Frame();
