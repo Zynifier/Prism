@@ -27,6 +27,9 @@
 #include "UObject/UObjectGlobals.h"
 
 #include "ImportSession.h"
+#include "RefractionImportCommandlet.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/FileHelper.h"
 #include "PrismClient.h"
 
 #define LOCTEXT_NAMESPACE "Refraction"
@@ -378,11 +381,44 @@ public:
 		Refraction::RegisterStyle();
 		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FRefractionModule::RegisterMenus));
 		if (!IsRunningCommandlet()) Poller = MakeUnique<Refraction::FJobPoller>();
+
+		// The commandlet's import inside a running editor, to watch it and look at the result:
+		//   Refraction.Import -pathsfile=<file> [-depth=N] [-overwrite] [-report=<file>] [-verifymaterials]
+		//   Refraction.Import -queue=<file>   (one parameter line per import, run in order)
+		// Runs on the next tick, so it can be passed to the editor with -ExecCmds.
+		ImportCommand = MakeUnique<FAutoConsoleCommand>(TEXT("Refraction.Import"),
+			TEXT("Import from Prism: -pathsfile=<file> [-depth=N] [-overwrite] [-report=<file>] [-verifymaterials], or -queue=<file of parameter lines>"),
+			FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+			{
+				const FString Params = FString::Join(Args, TEXT(" "));
+				FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Params](float)
+				{
+					TArray<FString> Runs;
+					FString Queue;
+					if (FParse::Value(*Params, TEXT("queue="), Queue, false))
+					{
+						FFileHelper::LoadFileToStringArray(Runs, *Queue.TrimQuotes());
+						Runs.RemoveAll([](const FString& L) { return L.TrimStartAndEnd().IsEmpty(); });
+					}
+					else
+					{
+						Runs.Add(Params);
+					}
+					for (const FString& Run : Runs)
+					{
+						UE_LOG(LogTemp, Display, TEXT("Refraction.Import %s"), *Run);
+						RefractionRunImport(Run);
+					}
+					UE_LOG(LogTemp, Display, TEXT("Refraction.Import: %d import(s) done"), Runs.Num());
+					return false;
+				}), 1.0f);
+			}));
 	}
 
 	virtual void ShutdownModule() override
 	{
 		Poller.Reset();
+		ImportCommand.Reset();
 		Refraction::FLiveImports::Get().Shutdown();
 		FPrismClient::Get().Reset();
 		UToolMenus::UnRegisterStartupCallback(this);
@@ -396,6 +432,7 @@ public:
 
 private:
 	TUniquePtr<Refraction::FJobPoller> Poller;
+	TUniquePtr<FAutoConsoleCommand> ImportCommand;
 
 	void RegisterMenus()
 	{

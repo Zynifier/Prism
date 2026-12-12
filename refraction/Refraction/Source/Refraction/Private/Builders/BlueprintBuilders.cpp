@@ -97,6 +97,12 @@ namespace
 		for (int32 Child : ChildrenOf(Ctx.Package, Index)) MapSubtree(Ctx, Child, Obj);
 	}
 
+	/** Function libraries derive from a class the editor will not offer as a blueprint parent. */
+	bool CanParentBlueprint(UClass* Parent)
+	{
+		return Parent && (FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent) || Parent->IsChildOf(UBlueprintFunctionLibrary::StaticClass()));
+	}
+
 	class FBlueprintBuilder : public FRefractionBuilder
 	{
 	public:
@@ -119,7 +125,7 @@ namespace
 			{
 				// Native game parent: the game's mappings give its chain to the nearest engine class.
 				Parent = Ctx.Session.ResolveClass(SuperRef.GetString(TEXT("ObjectName")), &Ctx.Package, FRJ());
-				if (Parent && !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent)) Parent = nullptr;
+				if (!CanParentBlueprint(Parent)) Parent = nullptr;
 			}
 			if (!Parent)
 			{
@@ -131,7 +137,7 @@ namespace
 				}
 				if (Parent) Ctx.Warn(FString::Printf(TEXT("native parent class is not in this project; using %s (inferred from its defaults)"), *Parent->GetName()));
 			}
-			if (!Parent || !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
+			if (!CanParentBlueprint(Parent))
 			{
 				Ctx.Warn(TEXT("blueprint parent class is missing or not blueprintable"));
 				return nullptr;
@@ -416,8 +422,19 @@ namespace
 				if (!EventGraph) return;
 				if (Parent)
 				{
-					int32 PosY = 0;
-					FKismetEditorUtilities::AddDefaultEventNode(BP, EventGraph, FName(*Name), Parent->GetOwnerClass(), PosY);
+					// Placed directly: the editor's AddDefaultEventNode also wires in a parent call, and
+					// crashes when the parent's implementation cannot be resolved (a parent Blueprint
+					// that is not in the project).
+					UClass* Owner = Parent->GetOwnerClass();
+					if (FBlueprintEditorUtils::FindOverrideForFunction(BP, Owner, FName(*Name))) return;
+					UK2Node_Event* Node = NewObject<UK2Node_Event>(EventGraph);
+					Node->EventReference.SetExternalMember(FName(*Name), Owner);
+					Node->bOverrideFunction = true;
+					Node->CreateNewGuid();
+					Node->PostPlacedNewNode();
+					Node->AllocateDefaultPins();
+					Node->NodePosY = EventGraph->Nodes.Num() * 160;
+					EventGraph->AddNode(Node, false, false);
 					return;
 				}
 				UK2Node_CustomEvent* Node = NewObject<UK2Node_CustomEvent>(EventGraph);

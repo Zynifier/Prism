@@ -29,12 +29,13 @@ public class Refraction : ModuleRules
 			"MaterialEditor",
 			"GameplayTags",
 			"AIModule", "AIGraph", "BehaviorTreeEditor",
-			"MovieScene", "MovieSceneTracks", "LevelSequence",
+			"MovieScene", "MovieSceneTracks", "LevelSequence", "TemplateSequence",
 			"Niagara", "NiagaraCore", "NiagaraEditor",
 			"MetasoundEngine", "MetasoundFrontend", "MetasoundEditor",
 			"ControlRig", "ControlRigDeveloper", "ControlRigEditor", "RigVM", "RigVMDeveloper",
 			"Landscape", "Foliage",
 			"Json",
+			"libOpus",
 		});
 	}
 }

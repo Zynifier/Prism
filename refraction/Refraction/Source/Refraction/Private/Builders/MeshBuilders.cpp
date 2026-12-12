@@ -267,7 +267,14 @@ namespace
 				Materials[I].ImportedMaterialSlotName = Names[I];
 			}
 
-			const int32 NumLods = Lods.Num();
+			// A Nanite mesh arrives as its full Nanite geometry followed by the cooked LODs, whose
+			// first one is the generated fallback. The source keeps the Nanite geometry as LOD 0
+			// and lets the build make the fallback again; the other cooked LODs stay.
+			TArray<int32> Used;
+			const bool bNanite = Lods.Num() > 1 && Lods[0].GetBool(TEXT("nanite")) && !Lods[1].GetBool(TEXT("nanite"));
+			for (int32 I = 0; I < Lods.Num(); ++I) if (!(bNanite && I == 1)) Used.Add(I);
+
+			const int32 NumLods = Used.Num();
 			Mesh->SetNumSourceModels(NumLods);
 			Mesh->GetSectionInfoMap().Clear();
 			if (NumLods > 1) Mesh->bAutoComputeLODScreenSize = false;
@@ -275,7 +282,7 @@ namespace
 			for (int32 Lod = 0; Lod < NumLods; ++Lod)
 			{
 				FLodView L;
-				if (!L.Read(*Frame, Lods[Lod]))
+				if (!L.Read(*Frame, Lods[Used[Lod]]))
 				{
 					Ctx.Warn(FString::Printf(TEXT("LOD %d has incomplete geometry"), Lod));
 					if (Lod == 0)
@@ -296,7 +303,9 @@ namespace
 				Source.BuildSettings.bGenerateLightmapUVs = false; // cooked meshes already carry their lightmap channel
 				Source.BuildSettings.bUseFullPrecisionUVs = false;
 				Source.ReductionSettings.PercentTriangles = 1.f;
-				if (L.ScreenSize > 0.f) Source.ScreenSize.Default = L.ScreenSize;
+				// LOD 0 of a Nanite mesh takes the screen size of the fallback it replaces.
+				const float Screen = bNanite && Lod == 0 ? (float)Lods[1].GetDouble(TEXT("screenSize")) : L.ScreenSize;
+				if (Screen > 0.f) Source.ScreenSize.Default = Screen;
 
 				FMeshDescription* MD = Mesh->CreateMeshDescription(Lod);
 				FStaticMeshAttributes A(*MD);
@@ -345,6 +354,8 @@ namespace
 			Mesh->GetOriginalSectionInfoMap().CopyFrom(Mesh->GetSectionInfoMap());
 
 			const FRefractionSettings& S = Ctx.Settings();
+			// Nanite settings are editor-only; a mesh cooked with Nanite data had it on.
+			if (bNanite) Mesh->NaniteSettings.bEnabled = true;
 			if (!S.Flag(TEXT("meshes"), TEXT("enable_nanite"), true)) Mesh->NaniteSettings.bEnabled = false;
 			if (!S.Flag(TEXT("meshes"), TEXT("import_sockets"), true)) Mesh->Sockets.Empty();
 			if (UBodySetup* Body = Mesh->GetBodySetup())

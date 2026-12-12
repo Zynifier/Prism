@@ -10,12 +10,24 @@
 #include "Curves/CurveLinearColorAtlas.h"
 #include "VectorField/VectorFieldStatic.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 
 int32 RefractionRestoreDistributions(UObject* Object, FRJ Properties);
 
 namespace
 {
 	using namespace RefractionUtil;
+
+	/** The engine font a cooked face was made from ("<anything>/Engine/Content/<rest>"), read from this engine's content. */
+	bool LoadEngineFont(const FString& SourceFilename, TArray<uint8>& Out)
+	{
+		FString Path = SourceFilename.Replace(TEXT("\\"), TEXT("/"));
+		int32 At = Path.Find(TEXT("/Engine/Content/"), ESearchCase::IgnoreCase);
+		if (At == INDEX_NONE) return false;
+		const FString Local = FPaths::Combine(FPaths::EngineContentDir(), Path.Mid(At + 16));
+		return FPaths::FileExists(Local) && FFileHelper::LoadFileToArray(Out, *Local);
+	}
 
 	/** Font faces: the font file is stored next to the package (.ufont) or inline. */
 	class FFontFaceBuilder : public FRefractionBuilder
@@ -37,8 +49,24 @@ namespace
 			FString Error;
 			if (!FPrismClient::Get().Call(Request, Frame, Error))
 			{
-				Ctx.Warn(FString::Printf(TEXT("font data not found: %s"), *Error));
-				return true;
+				// No .ufont beside the package: the face keeps its font inline (UE4 fonts).
+				const FString Inline = FString::Printf(TEXT("{\"op\":\"font_face\",\"path\":\"%s\",\"export\":\"%s\"}"),
+					*RJEscape(Ctx.Package.SourcePath), *RJEscape(Ctx.Slot().SourceName));
+				FString InlineError;
+				if (!FPrismClient::Get().Call(Inline, Frame, InlineError))
+				{
+					// Cooked without its data: an engine font this engine still ships can be read from disk.
+					TArray<uint8> EngineFont;
+					if (LoadEngineFont(Face->SourceFilename, EngineFont))
+					{
+						Face->InitializeFromBulkData(FPaths::GetCleanFilename(Face->SourceFilename), Face->Hinting, EngineFont.GetData(), EngineFont.Num());
+						Face->CacheSubFaces();
+						Ctx.Warn(FString::Printf(TEXT("font cooked without its data; this engine's %s was used"), *FPaths::GetCleanFilename(Face->SourceFilename)));
+						return true;
+					}
+					Ctx.Warn(FString::Printf(TEXT("font data not found: %s; %s"), *Error, *InlineError));
+					return true;
+				}
 			}
 			const TArrayView<const uint8> Data = Frame.Range(Frame.Head().Get(TEXT("data")));
 			const FString Source = Face->SourceFilename.IsEmpty() ? Face->GetName() + TEXT(".ttf") : FPaths::GetCleanFilename(Face->SourceFilename);

@@ -81,6 +81,8 @@ public:
 
 	/** Bridge op whose payload this builder needs, fetched ahead of time. */
 	virtual const TCHAR* PayloadOp() const { return nullptr; }
+	/** The payload to prefetch for exports of one class this builder handles; PayloadOp unless overridden. */
+	virtual const TCHAR* PayloadOpForClass(const UClass* Class) const { return PayloadOp(); }
 
 	/** Creates the object. Default: NewObject. */
 	virtual UObject* Create(FBuildContext& Ctx, UObject* Outer, UClass* Class, FName Name, EObjectFlags Flags);
@@ -191,6 +193,8 @@ public:
 
 	FRefractionSettings Settings;
 	FImportReport Report;
+	/** When set, replaces the "overwrite existing" setting for this session (batch imports skip what is already there). */
+	TOptional<bool> OverwriteExistingOverride;
 
 	// ---- used by the applier and builders
 

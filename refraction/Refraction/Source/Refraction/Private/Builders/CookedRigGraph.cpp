@@ -10,6 +10,8 @@
 #include "RigVMModel/RigVMController.h"
 #include "RigVMModel/RigVMGraph.h"
 
+DEFINE_LOG_CATEGORY_STATIC(LogRefractionRigGraph, Log, All);
+
 namespace
 {
 	// Cooked operands identify a register and, optionally, a path inside it.
@@ -145,7 +147,7 @@ namespace
 			FRegisterState Memory;
 			Walk(0, Instructions.Num(), {}, Memory, 0);
 			Controller->EnableReporting(bReporting);
-			UE_LOG(LogTemp, Display, TEXT("%s: rebuilt %d nodes, %d links and %d defaults from %d RigVM instructions"),
+			UE_LOG(LogRefractionRigGraph, Display, TEXT("%s: rebuilt %d nodes, %d links and %d defaults from %d RigVM instructions"),
 				*Blueprint.GetName(), Model->GetNodes().Num(), Model->GetLinks().Num(), Defaults, Instructions.Num());
 			if (!Missing.IsEmpty() || LostPins || FailedLinks || Unsupported)
 				Ctx.Warn(FString::Printf(TEXT("Control Rig graph: %d unresolved pin(s), %d refused link(s), %d unsupported instruction(s); missing units: %s"),

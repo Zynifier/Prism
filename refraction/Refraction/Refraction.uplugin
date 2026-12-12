@@ -22,6 +22,7 @@
 		{ "Name": "Niagara", "Enabled": true },
 		{ "Name": "Metasound", "Enabled": true },
 		{ "Name": "ControlRig", "Enabled": true },
-		{ "Name": "EnhancedInput", "Enabled": true }
+		{ "Name": "EnhancedInput", "Enabled": true },
+		{ "Name": "TemplateSequence", "Enabled": true }
 	]
 }

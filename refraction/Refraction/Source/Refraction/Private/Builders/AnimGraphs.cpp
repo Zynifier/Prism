@@ -196,7 +196,8 @@ namespace
 				Nodes.Add({ Name, Type, Values.Get(*Name), NodeData[Nodes.Num()], nullptr });
 			}
 			if (Nodes.IsEmpty()) return false; // child anim blueprints keep their parent's graph
-			if (NodeData.Num() != Nodes.Num())
+			// UE4 classes keep every input on the node itself and have no node data at all.
+			if (NodeData.Num() > 0 && NodeData.Num() != Nodes.Num())
 			{
 				Ctx.Warn(FString::Printf(TEXT("anim graph: %d node members but %d node data entries; graph not rebuilt"), Nodes.Num(), NodeData.Num()));
 				return false;

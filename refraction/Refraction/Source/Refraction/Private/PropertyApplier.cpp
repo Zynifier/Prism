@@ -26,6 +26,24 @@ namespace Refraction
 	};
 
 	static void ApplyValue(FApplyContext& Ctx, FProperty* Prop, void* Value, FRJ Json);
+	/**
+	 * A struct field a later header renamed by prefixing it (Transform -> ActorTransform): the one
+	 * property whose name ends with the cooked key, when the cooked data does not name it as well.
+	 */
+	static FProperty* SuffixField(const UStruct* Struct, const FString& Key, FRJ Obj)
+	{
+		if (Key.Len() < 4) return nullptr;
+		FProperty* Found = nullptr;
+		for (TFieldIterator<FProperty> It(Struct); It; ++It)
+		{
+			const FString Name = It->GetName();
+			if (Name.Len() <= Key.Len() || !Name.EndsWith(Key, ESearchCase::CaseSensitive) || Obj.Has(*Name)) continue;
+			if (Found) return nullptr;
+			Found = *It;
+		}
+		return Found;
+	}
+
 	static void ApplyStruct(FApplyContext& Ctx, const UStruct* Struct, void* Container, FRJ Obj, bool bTopLevel);
 
 	/** Per-struct name lookup, case-insensitive, built once. */
@@ -147,10 +165,12 @@ namespace Refraction
 			SetSoftPath(Ctx, *(FSoftObjectPath*)Value, Json);
 			return true;
 		}
-		if ((Struct == DateTimeStruct) && Json.IsNumber())
+		static UScriptStruct* TimespanStruct = FindObject<UScriptStruct>(nullptr, TEXT("/Script/CoreUObject.Timespan"));
+		if (Struct == DateTimeStruct || Struct == TimespanStruct)
 		{
-			*(int64*)Value = Json.AsInt();
-			return true;
+			// Both are one int64 of ticks the engine keeps private; cooked as the number or {"Ticks": n}.
+			if (Json.IsNumber()) { *(int64*)Value = Json.AsInt(); return true; }
+			if (Json.IsObject() && Json.Has(TEXT("Ticks"))) { *(int64*)Value = Json.GetInt(TEXT("Ticks")); return true; }
 		}
 		if (Struct == FGameplayTag::StaticStruct() && Json.IsString())
 		{
@@ -370,6 +390,12 @@ namespace Refraction
 		{
 			return Key == TEXT("Size") || Key == TEXT("SizeSquared") || Key == TEXT("IsNormalized");
 		}
+		// A material input names the expression it reads; the material builder wires it by that name.
+		if (Key == TEXT("ExpressionName"))
+		{
+			const FString Name = Struct->GetName();
+			return Name == TEXT("ExpressionInput") || Name.EndsWith(TEXT("MaterialInput"));
+		}
 		return false;
 	}
 
@@ -404,8 +430,19 @@ namespace Refraction
 			}
 			if (bTopLevel) Key = Ctx.Session.Settings.MapProperty(OwnerClass, Key);
 
+			// FVector2MaterialInput's constant became two floats.
+			if (Key == TEXT("Constant") && Struct->GetName() == TEXT("Vector2MaterialInput") && Obj[I].IsObject())
+			{
+				const FRJ V = Obj[I];
+				for (const TCHAR* Axis : {TEXT("X"), TEXT("Y")})
+					if (FFloatProperty* F = CastField<FFloatProperty>(FindProperty(Struct, FString(TEXT("Constant")) + Axis)))
+						F->SetPropertyValue_InContainer(Container, (float)V.GetDouble(Axis));
+				continue;
+			}
+
 			FProperty* Prop = FindProperty(Struct, Key);
 			if (!Prop) Prop = FindProperty(Struct, RenamedField(Struct, Key));
+			if (!Prop && !bTopLevel) Prop = SuffixField(Struct, Key, Obj);
 			if (!Prop || ArrayIndex >= Prop->ArrayDim)
 			{
 				Ctx.Session.NoteUnplaced(Struct, Key);

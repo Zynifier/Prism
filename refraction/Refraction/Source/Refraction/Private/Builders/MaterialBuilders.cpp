@@ -8,7 +8,8 @@
 // own editor would have done: function calls are refreshed from the functions
 // they call, nodes this engine has no class for are stood in for by a marked
 // reroute, and pins naming material attributes this engine lacks come off.
-// A cooked material that kept no graph gets one built from its cached
+// A cooked material that kept no graph gets one rebuilt from the shaders cooked
+// into it (UE4 cooks keep them inline), or else one built from its cached
 // parameters, so its instances still have every parameter to override.
 // Instances translate UE4 parameter names and rebuild their static permutation.
 
@@ -20,6 +21,8 @@
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionClamp.h"
 #include "Materials/MaterialExpressionComment.h"
+#include "Materials/MaterialExpressionCustom.h"
+#include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialExpressionGetMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionReroute.h"
@@ -310,6 +313,96 @@ namespace
 	}
 
 	/**
+	 * Sums `Values` (left to right as placed) into a clamp and connects it to the input the
+	 * material's domain draws with, so a graph that lost its authored logic still compiles and
+	 * shows its parameters.
+	 */
+	void ConnectToOutput(UMaterial* Material, FMaterialExpressionCollection& Collection, const TArray<UMaterialExpression*>& Values)
+	{
+		UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
+		auto Place = [&](UMaterialExpression* X, int32 X0, int32 Y0)
+		{
+			X->Material = Material;
+			X->MaterialExpressionEditorX = X0;
+			X->MaterialExpressionEditorY = Y0;
+			Collection.AddExpression(X);
+		};
+		int32 Right = -250;
+		for (const UMaterialExpression* V : Values) Right = FMath::Max(Right, V->MaterialExpressionEditorX + 600);
+		UMaterialExpressionClamp* Clamp = NewObject<UMaterialExpressionClamp>(Material, NAME_None, RF_Transactional);
+		Place(Clamp, Right, 0);
+		UMaterialExpressionAdd* Last = nullptr;
+		for (UMaterialExpression* Value : Values)
+		{
+			UMaterialExpressionAdd* Add = NewObject<UMaterialExpressionAdd>(Material, NAME_None, RF_Transactional);
+			Place(Add, Value->MaterialExpressionEditorX + 300, Value->MaterialExpressionEditorY);
+			Add->A.Connect(0, Value);
+			if (Last) Last->B.Connect(0, Add);
+			else Clamp->Input.Connect(0, Add);
+			Last = Add;
+		}
+
+		// Into the input the material's domain draws with.
+		const bool bEmissive = Material->MaterialDomain == MD_PostProcess || Material->MaterialDomain == MD_LightFunction || Material->MaterialDomain == MD_UI
+			|| (Material->MaterialDomain == MD_Surface && Material->GetShadingModels().HasOnlyShadingModel(MSM_Unlit));
+		if (Material->bUseMaterialAttributes)
+		{
+			UMaterialExpressionSetMaterialAttributes* Set = NewObject<UMaterialExpressionSetMaterialAttributes>(Material, NAME_None, RF_Transactional);
+			Place(Set, Right + 150, 0);
+			Set->AttributeSetTypes.Add(FMaterialAttributeDefinitionMap::GetID(bEmissive ? MP_EmissiveColor : MP_BaseColor));
+			Set->Inputs.AddDefaulted();
+			Set->Inputs.Last().InputName = FName(*FMaterialAttributeDefinitionMap::GetDisplayNameForMaterial(Set->AttributeSetTypes.Last(), Material).ToString());
+			Set->Inputs.Last().Connect(0, Clamp);
+			Data->MaterialAttributes.Connect(0, Set);
+		}
+		else if (bEmissive)
+		{
+			Data->EmissiveColor.Connect(0, Clamp);
+		}
+		else
+		{
+			Data->BaseColor.Connect(0, Clamp);
+		}
+	}
+
+	/**
+	 * Older cooks keep a material's parameter and texture nodes but strip the rest, so its
+	 * outputs name nodes that are gone. True when no output is connected but one was.
+	 */
+	bool LostOutputs(FBuildContext& Ctx, UMaterial* Material)
+	{
+		for (int32 P = 0; P < MP_MAX; ++P)
+		{
+			const FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P);
+			if (In && In->Expression) return false;
+		}
+		const FRJ Props = Ctx.Json().Get(TEXT("Properties"));
+		for (int32 I = 0; I < Props.Num(); ++I)
+		{
+			const FRJ V = Props[I];
+			if (!V.IsObject() || !V.Has(TEXT("ExpressionName"))) continue;
+			const FString Name = V.GetString(TEXT("ExpressionName"));
+			if (!Name.IsEmpty() && Name != TEXT("None")) return true;
+		}
+		return false;
+	}
+
+	/** Wires what an older cook kept of a graph into the output; returns how many nodes feed it. */
+	int32 WireKeptNodes(UMaterial* Material, FMaterialExpressionCollection& Collection)
+	{
+		TArray<UMaterialExpression*> Values;
+		for (UMaterialExpression* X : Collection.Expressions)
+		{
+			// Values that need no input: scalar and vector parameters, texture samples.
+			if (Cast<UMaterialExpressionScalarParameter>(X) || Cast<UMaterialExpressionVectorParameter>(X) || Cast<UMaterialExpressionTextureSample>(X))
+				Values.Add(X);
+		}
+		Values.Sort([](const UMaterialExpression& A, const UMaterialExpression& B) { return A.MaterialExpressionEditorY < B.MaterialExpressionEditorY; });
+		if (!Values.IsEmpty()) ConnectToOutput(Material, Collection, Values);
+		return Values.Num();
+	}
+
+	/**
 	 * A graph of every parameter the cooked material kept, summed into its output, so it compiles
 	 * and its instances have every parameter to override. The authored graph is not recoverable.
 	 */
@@ -317,7 +410,6 @@ namespace
 	{
 		const FRJ Cached = Ctx.Json().Get(TEXT("CachedExpressionData"));
 		if (!Cached) return false;
-		UMaterialEditorOnlyData* Data = Material->GetEditorOnlyData();
 
 		int32 Column = -900;
 		int32 Row = 0;
@@ -328,17 +420,8 @@ namespace
 			X->MaterialExpressionEditorY = Y0;
 			Collection.AddExpression(X);
 		};
-		UMaterialExpressionAdd* Last = nullptr;
-		UMaterialExpressionClamp* Clamp = nullptr;
-		auto Sum = [&](UMaterialExpression* Value)
-		{
-			UMaterialExpressionAdd* Add = NewObject<UMaterialExpressionAdd>(Material, NAME_None, RF_Transactional);
-			Place(Add, Value->MaterialExpressionEditorX + 300, Value->MaterialExpressionEditorY);
-			Add->A.Connect(0, Value);
-			if (Last) Last->B.Connect(0, Add);
-			else Clamp->Input.Connect(0, Add);
-			Last = Add;
-		};
+		TArray<UMaterialExpression*> Values;
+		auto Sum = [&](UMaterialExpression* Value) { Values.Add(Value); };
 		auto Param = [&](auto* P, const FString& Name)
 		{
 			P->ParameterName = FName(*Name);
@@ -346,8 +429,6 @@ namespace
 			Place(P, Column, Row);
 			Row += 160;
 		};
-		Clamp = NewObject<UMaterialExpressionClamp>(Material, NAME_None, RF_Transactional);
-		Place(Clamp, -250, 0);
 		int32 Made = 0;
 
 		// Scalars and vectors, with the custom primitive data slot each reads when it has one.
@@ -428,29 +509,250 @@ namespace
 			return false;
 		}
 
-		// Into the input the material's domain draws with.
-		const bool bEmissive = Material->MaterialDomain == MD_PostProcess || Material->MaterialDomain == MD_LightFunction || Material->MaterialDomain == MD_UI
-			|| (Material->MaterialDomain == MD_Surface && Material->GetShadingModels().HasOnlyShadingModel(MSM_Unlit));
-		if (Material->bUseMaterialAttributes)
-		{
-			UMaterialExpressionSetMaterialAttributes* Set = NewObject<UMaterialExpressionSetMaterialAttributes>(Material, NAME_None, RF_Transactional);
-			Place(Set, -100, 0);
-			Set->AttributeSetTypes.Add(FMaterialAttributeDefinitionMap::GetID(bEmissive ? MP_EmissiveColor : MP_BaseColor));
-			Set->Inputs.AddDefaulted();
-			Set->Inputs.Last().InputName = FName(*FMaterialAttributeDefinitionMap::GetDisplayNameForMaterial(Set->AttributeSetTypes.Last(), Material).ToString());
-			Set->Inputs.Last().Connect(0, Clamp);
-			Data->MaterialAttributes.Connect(0, Set);
-		}
-		else if (bEmissive)
-		{
-			Data->EmissiveColor.Connect(0, Clamp);
-		}
-		else
-		{
-			Data->BaseColor.Connect(0, Clamp);
-		}
+		ConnectToOutput(Material, Collection, Values);
 		Ctx.Warn(FString::Printf(TEXT("%s: cooked without its graph; built one from its %d parameter(s)"), *Material->GetName(), Made));
 		return true;
+	}
+
+	// ------------------------------------------------------------------ decompiled graphs
+
+	EMaterialProperty PinProperty(const FString& Pin)
+	{
+		static const TMap<FString, EMaterialProperty> Pins = {
+			{TEXT("BaseColor"), MP_BaseColor}, {TEXT("Metallic"), MP_Metallic}, {TEXT("Specular"), MP_Specular},
+			{TEXT("Roughness"), MP_Roughness}, {TEXT("EmissiveColor"), MP_EmissiveColor}, {TEXT("Normal"), MP_Normal},
+			{TEXT("Opacity"), MP_Opacity}, {TEXT("OpacityMask"), MP_OpacityMask}, {TEXT("AmbientOcclusion"), MP_AmbientOcclusion},
+			{TEXT("WorldPositionOffset"), MP_WorldPositionOffset}, {TEXT("SubsurfaceColor"), MP_SubsurfaceColor},
+			{TEXT("ClearCoat"), MP_CustomData0}, {TEXT("ClearCoatRoughness"), MP_CustomData1},
+			{TEXT("PixelDepthOffset"), MP_PixelDepthOffset}, {TEXT("Refraction"), MP_Refraction},
+		};
+		const EMaterialProperty* P = Pins.Find(Pin);
+		return P ? *P : MP_MAX;
+	}
+
+	/** Sets an input from a `[node, output, "mask"]` link. */
+	void Wire(FExpressionInput& In, UMaterialExpression* From, FRJ Link)
+	{
+		In.Connect((int32)Link[1].AsInt(), From);
+		const FString Mask = Link[2].AsString();
+		if (Mask.IsEmpty()) return;
+		In.Mask = 1;
+		In.MaskR = Mask.Contains(TEXT("r"));
+		In.MaskG = Mask.Contains(TEXT("g"));
+		In.MaskB = Mask.Contains(TEXT("b"));
+		In.MaskA = Mask.Contains(TEXT("a"));
+	}
+
+	UTexture* LoadTexturePath(FBuildContext& Ctx, const FString& Path)
+	{
+		if (Path.IsEmpty() || Path == TEXT("None")) return nullptr;
+		// "<Root>/Content/X.Y" (container form) as a mount path: "/Game/X.Y", "/Engine/X.Y".
+		FString Mounted = Path;
+		if (!Mounted.StartsWith(TEXT("/")))
+		{
+			TArray<FString> Parts;
+			Mounted.ParseIntoArray(Parts, TEXT("/"));
+			const int32 Content = Parts.IndexOfByKey(TEXT("Content"));
+			if (Content > 0)
+			{
+				const FString Root = Content == 1 ? (Parts[0] == TEXT("Engine") ? TEXT("Engine") : TEXT("Game")) : Parts[Content - 1];
+				Mounted = TEXT("/") + Root + TEXT("/") + FString::Join(TArrayView<const FString>(Parts).RightChop(Content + 1), TEXT("/"));
+			}
+		}
+		for (const FString& Candidate : {Ctx.Session.RemapSoftPath(Mounted), Mounted, Path})
+		{
+			if (UTexture* T = FindObject<UTexture>(nullptr, *Candidate)) return T;
+			if (UTexture* T = LoadObject<UTexture>(nullptr, *Candidate, nullptr, LOAD_NoWarn | LOAD_Quiet)) return T;
+		}
+		return nullptr;
+	}
+
+	/** Sets one property from the text the bridge gave; strings and names as they are. */
+	bool SetProp(UObject* Object, const FString& Name, const FString& Text)
+	{
+		FProperty* P = Object->GetClass()->FindPropertyByName(*Name);
+		if (!P) return false;
+		void* Value = P->ContainerPtrToValuePtr<void>(Object);
+		if (FStrProperty* Str = CastField<FStrProperty>(P)) { Str->SetPropertyValue(Value, Text); return true; }
+		if (FNameProperty* NameProp = CastField<FNameProperty>(P)) { NameProp->SetPropertyValue(Value, FName(*Text)); return true; }
+		return P->ImportText_Direct(*Text, Value, Object, PPF_None) != nullptr;
+	}
+
+	/**
+	 * Rebuilds the authored graph from the material's cooked shaders: the bridge decompiles the
+	 * base pass pixel shader and its uniform expressions into expressions and links. Kept
+	 * parameter and texture nodes stand in for the decompiled ones they match, so they keep their
+	 * names, groups and GUIDs. Returns how many pins it connected.
+	 */
+	int32 BuildDecompiledGraph(FBuildContext& Ctx, UMaterial* Material, FMaterialExpressionCollection& Collection)
+	{
+		const FPrismFrame* Frame = Ctx.Payload(TEXT("material_graph"));
+		if (!Frame) return 0;
+		const FRJ Head = Frame->Head();
+		const FRJ Graph = Head.Get(TEXT("graph"));
+		if (!Graph)
+		{
+			const FString Error = Head.GetString(TEXT("error"));
+			if (!Error.IsEmpty()) Ctx.Warn(FString::Printf(TEXT("%s: shaders not decompiled: %s"), *Material->GetName(), *Error));
+			return 0;
+		}
+		const FRJ Nodes = Graph.Get(TEXT("nodes"));
+		const FRJ Pins = Graph.Get(TEXT("pins"));
+		if (Nodes.Num() == 0 || Pins.Num() == 0) return 0;
+		const FRJ Textures = Head.Get(TEXT("textures"));
+
+		// Kept nodes the decompiled ones can reuse: parameters by name, plain samples by texture.
+		TMap<FName, UMaterialExpression*> KeptParams;
+		TMap<UTexture*, TArray<UMaterialExpressionTextureSample*>> KeptSamples;
+		for (UMaterialExpression* X : Collection.Expressions)
+		{
+			if (!X) continue;
+			const FName Param = X->GetParameterName();
+			if (!Param.IsNone()) KeptParams.Add(Param, X);
+			else if (UMaterialExpressionTextureSample* T = Cast<UMaterialExpressionTextureSample>(X); T && T->Texture && !T->IsA<UMaterialExpressionTextureSampleParameter>())
+				KeptSamples.FindOrAdd(T->Texture).Add(T);
+		}
+
+		TArray<UMaterialExpression*> Made;
+		Made.SetNumZeroed(Nodes.Num());
+		int32 Custom = 0, Switches = 0;
+		// A switch rebuilt from permutations can sit in several places; the copies share the kept one's group.
+		TMap<FName, UMaterialExpressionParameter*> FirstOfParam;
+		for (int32 I = 0; I < Nodes.Num(); ++I)
+		{
+			const FRJ N = Nodes[I];
+			const FString ClassName = N.GetString(TEXT("class"));
+			UClass* Class = FindObject<UClass>(nullptr, *(TEXT("/Script/Engine.MaterialExpression") + ClassName));
+			const FRJ Props = N.Get(TEXT("props"));
+			const FRJ Tex = N.Get(TEXT("texture"));
+			UTexture* Texture = nullptr;
+			if (Tex)
+			{
+				const int32 Index = (int32)Tex.GetInt(TEXT("index"), -1);
+				if (Index >= 0 && Index < Textures.Num()) Texture = LoadTexturePath(Ctx, Textures[Index].AsString());
+			}
+
+			UMaterialExpression* X = nullptr;
+			const FString Param = Props ? Props.GetString(TEXT("ParameterName")) : FString();
+			const FString TexParam = Tex ? Tex.GetString(TEXT("param")) : FString();
+			if (!Param.IsEmpty() || !TexParam.IsEmpty())
+			{
+				UMaterialExpression** Kept = KeptParams.Find(FName(*(Param.IsEmpty() ? TexParam : Param)));
+				if (Kept && Class && (*Kept)->IsA(Class)) { X = *Kept; KeptParams.Remove(FName(*(Param.IsEmpty() ? TexParam : Param))); }
+				if (UMaterialExpressionParameter* AsParam = Cast<UMaterialExpressionParameter>(X)) FirstOfParam.Add(AsParam->ParameterName, AsParam);
+			}
+			else if (Texture && ClassName == TEXT("TextureSample"))
+			{
+				if (TArray<UMaterialExpressionTextureSample*>* Same = KeptSamples.Find(Texture); Same && Same->Num() > 0) X = Same->Pop();
+			}
+			if (!X)
+			{
+				if (!Class || !Class->IsChildOf(UMaterialExpression::StaticClass()))
+				{
+					// No such expression here: a Custom expression that yields zero keeps the graph compiling.
+					UMaterialExpressionCustom* C = NewObject<UMaterialExpressionCustom>(Material, NAME_None, RF_Transactional);
+					C->Code = TEXT("return 0;");
+					C->Description = ClassName;
+					C->Inputs.Reset();
+					X = C;
+					Ctx.Warn(FString::Printf(TEXT("%s: decompiled graph needs %s, which this engine lacks; 0 stands in"), *Material->GetName(), *ClassName));
+				}
+				else
+				{
+					X = NewObject<UMaterialExpression>(Material, Class, NAME_None, RF_Transactional);
+					for (int32 P = 0; Props && P < Props.Num(); ++P) SetProp(X, Props.KeyAt(P), Props[P].AsString());
+					if (UMaterialExpressionParameter* AsParam = Cast<UMaterialExpressionParameter>(X))
+					{
+						AsParam->UpdateParameterGuid(true, true);
+						if (UMaterialExpressionParameter** First = FirstOfParam.Find(AsParam->ParameterName))
+						{
+							AsParam->Group = (*First)->Group;
+							AsParam->SortPriority = (*First)->SortPriority;
+						}
+						else FirstOfParam.Add(AsParam->ParameterName, AsParam);
+					}
+					if (ClassName == TEXT("StaticSwitchParameter")) ++Switches;
+				}
+				Collection.AddExpression(X);
+			}
+			X->Material = Material;
+			X->Function = nullptr;
+			if (UMaterialExpressionTextureBase* T = Cast<UMaterialExpressionTextureBase>(X))
+			{
+				if (!TexParam.IsEmpty())
+				{
+					if (UMaterialExpressionTextureSampleParameter* TP = Cast<UMaterialExpressionTextureSampleParameter>(X))
+					{
+						TP->ParameterName = FName(*TexParam);
+						TP->UpdateParameterGuid(true, true);
+					}
+				}
+				if (Texture) T->Texture = Texture;
+				else if (!T->Texture) T->Texture = LoadObject<UTexture>(nullptr, Tex && Tex.GetString(TEXT("kind")) == TEXT("Cube")
+					? TEXT("/Engine/EngineResources/DefaultTextureCube.DefaultTextureCube") : TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+				T->AutoSetSampleType();
+				if (Tex && Tex.GetString(TEXT("sampler")) == TEXT("Normal")) T->SamplerType = SAMPLERTYPE_Normal;
+			}
+			if (UMaterialExpressionCustom* C = Cast<UMaterialExpressionCustom>(X); C && N.Has(TEXT("custom")))
+			{
+				const FRJ Names = N.Get(TEXT("custom"));
+				C->Inputs.Reset();
+				for (int32 K = 0; K < Names.Num(); ++K) C->Inputs.AddDefaulted_GetRef().InputName = FName(*Names[K].AsString());
+				++Custom;
+			}
+			const FRJ Pos = N.Get(TEXT("pos"));
+			X->MaterialExpressionEditorX = (int32)Pos[0].AsInt();
+			X->MaterialExpressionEditorY = (int32)Pos[1].AsInt();
+			Made[I] = X;
+		}
+
+		// Links into inputs, by input property name or Custom input name.
+		for (int32 I = 0; I < Nodes.Num(); ++I)
+		{
+			const FRJ In = Nodes[I].Get(TEXT("in"));
+			UMaterialExpression* X = Made[I];
+			for (int32 K = 0; In && K < In.Num(); ++K)
+			{
+				const FString Name = In.KeyAt(K);
+				const FRJ Link = In[K];
+				const int32 From = (int32)Link[0].AsInt(-1);
+				if (!Made.IsValidIndex(From) || !Made[From]) continue;
+				if (UMaterialExpressionCustom* C = Cast<UMaterialExpressionCustom>(X))
+				{
+					for (FCustomInput& CI : C->Inputs) if (CI.InputName == FName(*Name)) Wire(CI.Input, Made[From], Link);
+					continue;
+				}
+				FStructProperty* P = FindFProperty<FStructProperty>(X->GetClass(), *Name);
+				if (!P)
+				{
+					Ctx.Warn(FString::Printf(TEXT("%s: %s has no input %s"), *Material->GetName(), *X->GetClass()->GetName(), *Name));
+					continue;
+				}
+				Wire(*P->ContainerPtrToValuePtr<FExpressionInput>(X), Made[From], Link);
+			}
+		}
+
+		int32 Connected = 0;
+		for (int32 P = 0; P < Pins.Num(); ++P)
+		{
+			const EMaterialProperty Property = PinProperty(Pins.KeyAt(P));
+			const FRJ Link = Pins[P];
+			const int32 From = (int32)Link[0].AsInt(-1);
+			FExpressionInput* In = Property == MP_MAX ? nullptr : Material->GetExpressionInputForProperty(Property);
+			if (!In || !Made.IsValidIndex(From) || !Made[From]) continue;
+			Wire(*In, Made[From], Link);
+			++Connected;
+		}
+		Material->bTangentSpaceNormal = Graph.GetBool(TEXT("tangentSpaceNormal"), true);
+
+		FString Notes;
+		const FRJ NoteList = Graph.Get(TEXT("notes"));
+		for (int32 K = 0; K < NoteList.Num(); ++K) Notes += (K ? TEXT("; ") : TEXT("")) + NoteList[K].AsString();
+		Ctx.Warn(FString::Printf(TEXT("%s: graph rebuilt from its cooked shaders: %d node(s), %d pin(s)%s%s%s"),
+			*Material->GetName(), Nodes.Num(), Connected, Custom ? *FString::Printf(TEXT(", %d Custom"), Custom) : TEXT(""),
+			Switches ? *FString::Printf(TEXT(", %d static switch node(s)"), Switches) : TEXT(""),
+			Notes.IsEmpty() ? TEXT("") : *(TEXT(" (") + Notes + TEXT(")"))));
+		return Connected;
 	}
 
 	/** A cooked material's texture expressions can come back empty; with one texture and one sampler, it is that sampler's. */
@@ -573,6 +875,8 @@ namespace
 		{
 			// Graph data lives in the editor-only object; the builder places it.
 			if (Name == TEXT("Expressions") || Name == TEXT("EditorComments")) return true;
+			// Gathered from the graph when the material compiles.
+			if (Name == TEXT("MaterialFunctionInfos") || Name == TEXT("MaterialParameterCollectionInfos")) return true;
 			FString Key = Name;
 			int32 Bracket;
 			if (Key.FindChar('[', Bracket)) Key = Key.Left(Bracket);
@@ -601,9 +905,30 @@ namespace
 			if (!Material || !Material->GetEditorOnlyData()) return;
 			FMaterialExpressionCollection& Collection = Material->GetExpressionCollection();
 			FixGraph(Ctx, Material, Material->GetEditorOnlyData(), Collection);
-			if (Collection.Expressions.Num() == 0 && Ctx.Settings().Section(TEXT("materials")).GetBool(TEXT("rebuild_parameter_graph"), true))
+			const bool bRebuild = Ctx.Settings().Section(TEXT("materials")).GetBool(TEXT("rebuild_parameter_graph"), true);
+			const bool bDecompile = Ctx.Settings().Section(TEXT("materials")).GetBool(TEXT("decompile_shaders"), true);
+			bool bAnyOutput = false;
+			for (int32 P = 0; P < MP_MAX && !bAnyOutput; ++P)
+			{
+				const FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P);
+				bAnyOutput = In && In->Expression;
+			}
+			if (bRebuild && bDecompile && !bAnyOutput && !Ctx.Json().Get(TEXT("CachedExpressionData"))
+				&& BuildDecompiledGraph(Ctx, Material, Collection) > 0)
+			{
+				// Rebuilt from the shaders.
+			}
+			else if (Collection.Expressions.Num() == 0 && bRebuild)
 			{
 				BuildParameterGraph(Ctx, Material, Collection);
+			}
+			else if (bRebuild && LostOutputs(Ctx, Material))
+			{
+				const int32 Kept = Collection.Expressions.Num();
+				const int32 Wired = WireKeptNodes(Material, Collection);
+				const int32 Listed = Ctx.Json().Get(TEXT("Properties")).Get(TEXT("Expressions")).Num();
+				Ctx.Warn(FString::Printf(TEXT("%s: cooked with %d of its %d graph node(s); %d kept parameter(s) and sample(s) feed its output in place of the stripped logic"),
+					*Material->GetName(), Kept, FMath::Max(Kept, Listed), Wired));
 			}
 			FillLoneTexture(Ctx, Collection);
 			PlaceResultNode(Material, Collection);

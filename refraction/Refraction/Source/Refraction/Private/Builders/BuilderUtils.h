@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ImportSession.h"
+#include "UObject/Class.h"
 
 struct FEdGraphPinType;
 

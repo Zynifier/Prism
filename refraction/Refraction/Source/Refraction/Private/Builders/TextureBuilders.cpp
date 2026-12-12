@@ -49,6 +49,12 @@ namespace
 	{
 	public:
 		virtual const TCHAR* PayloadOp() const override { return TEXT("texture"); }
+		virtual const TCHAR* PayloadOpForClass(const UClass* Class) const override
+		{
+			// Render targets and media textures have no cooked pixels to fetch.
+			const bool bSource = Class->IsChildOf<UTexture2D>() || Class->IsChildOf<UTextureCube>() || Class->IsChildOf<UTexture2DArray>() || Class->IsChildOf<UVolumeTexture>();
+			return bSource ? PayloadOp() : nullptr;
+		}
 
 		virtual bool Build(FBuildContext& Ctx) override
 		{

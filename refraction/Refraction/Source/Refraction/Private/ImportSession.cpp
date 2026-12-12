@@ -6,6 +6,7 @@
 #include "Misc/ScopedSlowTask.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectHash.h"
+#include "UObject/UObjectIterator.h"
 #include "UObject/SavePackage.h"
 #include "PackageTools.h"
 
@@ -45,7 +46,7 @@ void FBuilderRegistry::Freeze()
 		if (It->HasAnyClassFlags(CLASS_Deprecated | CLASS_NewerVersionExists)) continue;
 		if (FRefractionBuilder* B = Find(*It))
 		{
-			if (const TCHAR* Op = B->PayloadOp()) PayloadByType.Add(It->GetName(), Op);
+			if (const TCHAR* Op = B->PayloadOpForClass(*It)) PayloadByType.Add(It->GetName(), Op);
 		}
 	}
 	bFrozen = true;
@@ -184,7 +185,7 @@ FImportSession::~FImportSession()
 void FImportSession::Warn(const FString& Message)
 {
 	UE_LOG(LogRefraction, Warning, TEXT("%s"), *Message);
-	if (Report.Warnings.Num() < 2000) Report.Warnings.Add(Message);
+	if (Report.Warnings.Num() < 50000) Report.Warnings.Add(Message);
 }
 
 void FImportSession::NoteUnplaced(const UStruct* Struct, const FString& Name)
@@ -454,6 +455,14 @@ bool FImportSession::CreateSlot(FPackageImport& Pkg, int32 Index)
 		CreateSlot(Pkg, Slot.OuterIndex);
 		FExportSlot& OuterSlot = Pkg.Slots[Slot.OuterIndex];
 		Outer = OuterSlot.Object;
+		// Inside an export that was not made (refused by its owner or skipped): not made either.
+		if (OuterSlot.bSkip && !OuterSlot.Object)
+		{
+			Slot.bVisiting = false;
+			Slot.bCreated = true;
+			Slot.bSkip = true;
+			return false;
+		}
 		if (OuterSlot.Builder)
 		{
 			FBuildContext OuterCtx{ *this, Pkg, Slot.OuterIndex };
@@ -722,7 +731,7 @@ void FImportSession::SaveAll()
 	{
 		if (IsValid(P) && P->IsDirty()) ToSave.Add(P);
 	}
-	UEditorLoadingAndSavingUtils::SavePackages(ToSave, true);
+	if (!ToSave.IsEmpty()) UEditorLoadingAndSavingUtils::SavePackages(ToSave, true);
 }
 
 void FImportSession::AddReferencedObjects(FReferenceCollector& Collector)
@@ -790,6 +799,7 @@ void FImportSession::Start(const TArray<FString>& InRoots, int32 InDepth, int64 
 			RunError = Err;
 			return nullptr;
 		}
+		if (OverwriteExistingOverride.IsSet()) Settings.bOverwriteExisting = OverwriteExistingOverride.GetValue();
 		// Engine content stays the project's own unless it is redirected.
 		const FString Full = Request + TEXT(",\"skipPrefixes\":[") + (Settings.bRedirectEngineContent ? TEXT("") : TEXT("\"Engine/\"")) + TEXT("]}");
 		TSharedPtr<FPrismFrame> Frame = MakeShared<FPrismFrame>();

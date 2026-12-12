@@ -105,6 +105,12 @@ namespace
 			ABrush* Brush = Cast<ABrush>(Ctx.Object());
 			UBrushComponent* Component = Brush ? Brush->GetBrushComponent() : nullptr;
 			if (!Component) return;
+			// Cooked models never carry their editor polygons, and the editor's brush proxy reads
+			// them unconditionally: a model left without a UPolys crashes the map when it is opened.
+			for (UModel* Model : { Brush->Brush.Get(), Component->Brush.Get() })
+			{
+				if (Model && !Model->Polys) Model->Polys = NewObject<UPolys>(Model, NAME_None, Model->GetFlags() & (RF_Transient | RF_Transactional));
+			}
 			// A brush that came through with its polygons (editor data) keeps them.
 			if (Brush->Brush && Brush->Brush->Polys && Brush->Brush->Polys->Element.Num() > 0) return;
 			UBodySetup* Body = Component->BrushBodySetup;

@@ -12,18 +12,106 @@
 #include "AudioDecompress.h"
 #include "Interfaces/IAudioFormat.h"
 #include "Modules/ModuleManager.h"
+#include "Misc/ScopeExit.h"
 #include "EdGraph/EdGraphNode.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
+
+THIRD_PARTY_INCLUDES_START
+#include "opus.h"
+THIRD_PARTY_INCLUDES_END
 
 namespace
 {
 	using namespace RefractionUtil;
 
+	constexpr uint8 UE4OpusId[] = { 'U', 'E', '4', 'O', 'P', 'U', 'S', 0 };
+
 	/**
-	 * Cooked codec streams (Bink, Opus, Vorbis, ADPCM, RAD) decoded with the engine's own
-	 * decoders, so the editor gets PCM source data no matter what the game shipped.
+	 * UE4's Opus container ("UE4OPUS": sample rate, sample count, channels, frame count, then
+	 * size-prefixed Opus packets). UE5's decoder only reads its newer container, so these streams
+	 * are decoded here with libopus.
 	 */
+	bool DecodeUE4Opus(TArrayView<const uint8> Data, TArray<uint8>& OutWav, FString& OutError)
+	{
+		constexpr int32 HeaderSize = sizeof(UE4OpusId) + 2 + 4 + 1 + 2;
+		OutWav.Reset();
+		if (Data.Num() < HeaderSize)
+		{
+			OutError = TEXT("truncated UE4 Opus header");
+			return false;
+		}
+		const uint8* P = Data.GetData() + sizeof(UE4OpusId);
+		const int32 SampleRate = P[0] | (P[1] << 8);
+		const uint32 SampleCount = uint32(P[2]) | (uint32(P[3]) << 8) | (uint32(P[4]) << 16) | (uint32(P[5]) << 24);
+		const int32 Channels = P[6];
+		const int32 Frames = P[7] | (P[8] << 8);
+		// Opus supports at most 120 ms of samples per packet. Each packet needs a size and payload.
+		const int32 MaxFrameSamples = SampleRate * 120 / 1000;
+		const int64 PcmBytes = int64(SampleCount) * Channels * sizeof(int16);
+		if ((Channels != 1 && Channels != 2) || SampleCount == 0 ||
+			Frames > (Data.Num() - HeaderSize) / 3 || SampleCount > int64(Frames) * MaxFrameSamples ||
+			PcmBytes > MAX_int32 - 44)
+		{
+			OutError = TEXT("invalid UE4 Opus header");
+			return false;
+		}
+		int Err = OPUS_OK;
+		OpusDecoder* Decoder = opus_decoder_create(SampleRate, Channels, &Err);
+		if (!Decoder)
+		{
+			OutError = FString::Printf(TEXT("libopus refused %d Hz, %d channel(s): %d"), SampleRate, Channels, Err);
+			return false;
+		}
+		ON_SCOPE_EXIT { opus_decoder_destroy(Decoder); };
+
+		const int32 TotalSamples = int32(SampleCount) * Channels;
+		TArray<int16> Pcm;
+		TArray<int16> Block;
+		Block.SetNumUninitialized(MaxFrameSamples * Channels);
+		int32 Offset = HeaderSize;
+		for (int32 F = 0; F < Frames; ++F)
+		{
+			if (Data.Num() - Offset < 2)
+			{
+				OutError = FString::Printf(TEXT("missing UE4 Opus packet %d"), F);
+				return false;
+			}
+			const int32 Size = Data[Offset] | (Data[Offset + 1] << 8);
+			Offset += 2;
+			if (Size == 0 || Size > Data.Num() - Offset)
+			{
+				OutError = FString::Printf(TEXT("invalid UE4 Opus packet %d size: %d"), F, Size);
+				return false;
+			}
+			const int Decoded = opus_decode(Decoder, Data.GetData() + Offset, Size, Block.GetData(), MaxFrameSamples, 0);
+			if (Decoded <= 0)
+			{
+				OutError = FString::Printf(TEXT("libopus rejected UE4 Opus packet %d: %d"), F, Decoded);
+				return false;
+			}
+			Offset += Size;
+			// The encoder may pad the last frame; keep only the declared samples.
+			Pcm.Append(Block.GetData(), FMath::Min(Decoded * Channels, TotalSamples - Pcm.Num()));
+		}
+		if (Pcm.Num() != TotalSamples)
+		{
+			OutError = TEXT("UE4 Opus stream decoded fewer samples than declared");
+			return false;
+		}
+		SerializeWaveFile(OutWav, reinterpret_cast<const uint8*>(Pcm.GetData()), int32(PcmBytes), Channels, SampleRate);
+		return true;
+	}
+
 	bool DecodeWithEngine(const FString& Format, TArrayView<const uint8> Data, TArray<uint8>& OutWav, FString& OutError)
 	{
+		if (Format.Equals(TEXT("opus"), ESearchCase::IgnoreCase) && Data.Num() >= sizeof(UE4OpusId) &&
+			FMemory::Memcmp(Data.GetData(), UE4OpusId, sizeof(UE4OpusId)) == 0)
+		{
+			OutError.Reset();
+			return DecodeUE4Opus(Data, OutWav, OutError);
+		}
 		static const TCHAR* DecoderModules[] = { TEXT("BinkAudioDecoder"), TEXT("OpusAudioDecoder"), TEXT("VorbisAudioDecoder"), TEXT("AdpcmAudioDecoder"), TEXT("RadAudioDecoder") };
 		static bool bLoaded = false;
 		if (!bLoaded)
@@ -62,6 +150,76 @@ namespace
 		return true;
 	}
 
+#if WITH_DEV_AUTOMATION_TESTS
+	IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRefractionLegacyOpusTest, "Refraction.Audio.LegacyOpus",
+		EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+	bool FRefractionLegacyOpusTest::RunTest(const FString& Parameters)
+	{
+		constexpr int32 Rate = 24000;
+		constexpr int32 Channels = 2;
+		constexpr int32 FrameSamples = Rate / 50;
+		constexpr int32 OutputSamples = 2 * FrameSamples - 1;
+		int Err = OPUS_OK;
+		OpusEncoder* Encoder = opus_encoder_create(Rate, Channels, OPUS_APPLICATION_AUDIO, &Err);
+		if (!TestNotNull(TEXT("Opus encoder"), Encoder)) return false;
+		ON_SCOPE_EXIT { opus_encoder_destroy(Encoder); };
+
+		TArray<uint8> Stream;
+		Stream.Append(UE4OpusId, UE_ARRAY_COUNT(UE4OpusId));
+		auto AppendLE = [&Stream](uint32 Value, int32 Bytes)
+		{
+			for (int32 I = 0; I < Bytes; ++I) Stream.Add(uint8(Value >> (8 * I)));
+		};
+		AppendLE(Rate, 2);
+		AppendLE(OutputSamples, 4);
+		AppendLE(Channels, 1);
+		AppendLE(2, 2);
+		int16 Input[FrameSamples * Channels]{};
+		for (int32 I = 0; I < FrameSamples; ++I)
+		{
+			Input[I * Channels] = I % 60 < 30 ? 2000 : -2000;
+			Input[I * Channels + 1] = -Input[I * Channels];
+		}
+		for (int32 Frame = 0; Frame < 2; ++Frame)
+		{
+			uint8 Packet[1275];
+			const int32 Bytes = opus_encode(Encoder, Input, FrameSamples, Packet, sizeof(Packet));
+			if (!TestTrue(TEXT("Generated Opus packet"), Bytes > 0)) return false;
+			AppendLE(Bytes, 2);
+			Stream.Append(Packet, Bytes);
+		}
+
+		TArray<uint8> Wave;
+		FString Error;
+		if (!TestTrue(TEXT("Decode generated stereo stream"), DecodeWithEngine(TEXT("OPUS"), Stream, Wave, Error)))
+		{
+			AddError(Error);
+			return false;
+		}
+		FWaveModInfo Info;
+		if (!TestTrue(TEXT("Read PCM WAV header"), Info.ReadWaveInfo(Wave.GetData(), Wave.Num()))) return false;
+		TestEqual(TEXT("Sample rate"), *Info.pSamplesPerSec, uint32(Rate));
+		TestEqual(TEXT("Channels"), *Info.pChannels, uint16(Channels));
+		TestEqual(TEXT("Bits per sample"), *Info.pBitsPerSample, uint16(16));
+		TestEqual(TEXT("Trim final padding"), Info.SampleDataSize, uint32(OutputSamples * Channels * sizeof(int16)));
+		bool bNonzero = false;
+		for (uint32 I = 0; I < Info.SampleDataSize; ++I) bNonzero |= Info.SampleDataStart[I] != 0;
+		TestTrue(TEXT("PCM is not silent"), bNonzero);
+
+		TestFalse(TEXT("Reject truncated header"), DecodeWithEngine(TEXT("OPUS"), MakeArrayView(Stream.GetData(), 8), Wave, Error));
+		TestEqual(TEXT("Header error"), Error, FString(TEXT("truncated UE4 Opus header")));
+		TestFalse(TEXT("Reject truncated packet"), DecodeWithEngine(TEXT("OPUS"), MakeArrayView(Stream.GetData(), Stream.Num() - 1), Wave, Error));
+		TestTrue(TEXT("No partial WAV"), Wave.IsEmpty());
+
+		const uint32 TooManySamples = 2 * FrameSamples + 1;
+		for (int32 I = 0; I < 4; ++I) Stream[10 + I] = uint8(TooManySamples >> (8 * I));
+		TestFalse(TEXT("Reject incorrect sample count"), DecodeWithEngine(TEXT("OPUS"), Stream, Wave, Error));
+		TestEqual(TEXT("Sample count error"), Error, FString(TEXT("UE4 Opus stream decoded fewer samples than declared")));
+		return true;
+	}
+#endif
+
 	class FSoundWaveBuilder : public FRefractionBuilder
 	{
 	public:
@@ -76,7 +234,9 @@ namespace
 			if (Wave->IsA<USoundWaveProcedural>()) return true;
 
 			const FPrismFrame* Frame = Ctx.Payload(TEXT("audio"));
-			if (!Frame) return false;
+			// Media sound waves play a media source and cook no audio; others may stream it from
+			// elsewhere. Either way the wave keeps its settings.
+			if (!Frame) return true;
 			const FRJ H = Frame->Head();
 			TArrayView<const uint8> Data = Frame->Range(H.Get(TEXT("data")));
 			const FString Format = H.GetString(TEXT("format"));

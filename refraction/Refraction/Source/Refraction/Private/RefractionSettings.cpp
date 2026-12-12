@@ -159,6 +159,11 @@ FString FRefractionSettings::MapProperty(const UClass* Class, const FString& Nam
 FString FRefractionSettings::MapClass(const FString& Name) const
 {
 	if (const FString* To = ClassRules.Find(Name)) return *To;
+	// Classes this engine replaced with another kind of asset that the builders rebuild.
+	static const TMap<FString, FString> Replaced = {
+		{ TEXT("CameraAnim"), TEXT("CameraAnimationSequence") }, // Matinee camera animation
+	};
+	if (const FString* To = Replaced.Find(Name)) return *To;
 	return Name;
 }
 
