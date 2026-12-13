@@ -1150,8 +1150,10 @@ namespace
 		for (int32 I = 0; I < Code.Num(); ++I)
 		{
 			const FRJ St = Code[I];
-			if (Token(St) != TEXT("EX_LocalFinalFunction") && Token(St) != TEXT("EX_FinalFunction")) continue;
-			if (!IsUbergraphName(LeafName(St.Get(TEXT("Function")).GetString(TEXT("ObjectName"))))) continue;
+			// Final calls name the function by reference; virtual ones (gameplay cue handlers) by name.
+			if (!IsCall(Token(St))) continue;
+			const FRJ Function = St.Get(TEXT("Function"));
+			if (!IsUbergraphName(Function.IsString() ? Function.AsString() : LeafName(Function.GetString(TEXT("ObjectName"))))) continue;
 			return (int32)St.Get(TEXT("Parameters"))[0].GetInt(TEXT("Value"), INDEX_NONE);
 		}
 		return INDEX_NONE;
@@ -1315,6 +1317,11 @@ namespace
 
 namespace RefractionGraphs
 {
+	bool IsTimelineCallback(const FString& Name)
+	{
+		return Name.EndsWith(TEXT("__UpdateFunc")) || Name.EndsWith(TEXT("__FinishedFunc")) || Name.Contains(TEXT("__EventFunc"));
+	}
+
 	bool IsEventStub(FRJ FunctionJson)
 	{
 		return StubEntry(FunctionJson.Get(TEXT("ScriptBytecode"))) != INDEX_NONE;
@@ -1343,7 +1350,7 @@ namespace RefractionGraphs
 		for (int32 I : Functions)
 		{
 			const FExportSlot& Slot = Ctx.Package.Slots[I];
-			UEdGraph* Graph = FindObject<UEdGraph>(BP, *Slot.Name);
+			UEdGraph* Graph = Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*Slot.Name)));
 			if (!Graph || !EntryOf(Graph) || StubEntry(Slot.Json.Get(TEXT("ScriptBytecode"))) != INDEX_NONE) continue;
 			TMap<FString, int32> Writes;
 			TMap<FString, FRJ> Props;
@@ -1373,7 +1380,7 @@ namespace RefractionGraphs
 		{
 			const FExportSlot& Slot = Ctx.Package.Slots[I];
 			const TSet<FString>* Locals = FunctionLocals.Find(Slot.Name);
-			UEdGraph* Graph = Locals ? FindObject<UEdGraph>(BP, *Slot.Name) : nullptr;
+			UEdGraph* Graph = Locals ? Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*Slot.Name))) : nullptr;
 			if (!Graph) continue;
 			FBytecodeGraph G(S, Graph, Slot.Json.Get(TEXT("ScriptBytecode")), false, Slot.Name);
 			G.Entry = EntryOf(Graph);
@@ -1494,6 +1501,7 @@ namespace RefractionGraphs
 				if (Offset == INDEX_NONE) continue;
 				// Anim node input handlers; the anim graph rebuild reports these.
 				if (Slot.Name.StartsWith(TEXT("EvaluateGraphExposedInputs_"))) continue;
+				if (RefractionGraphs::IsTimelineCallback(Slot.Name)) { S.Unsupported.FindOrAdd(TEXT("timeline"))++; continue; }
 				UK2Node_Event* Event = FindEvent(EventGraph, FName(*Slot.Name));
 				if (!Event && Slot.Name.StartsWith(TEXT("BndEvt__"))) Event = MakeBoundEvent(S, EventGraph, Slot.Name);
 				if (!Event)

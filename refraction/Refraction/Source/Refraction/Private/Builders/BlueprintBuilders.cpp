@@ -100,6 +100,40 @@ namespace
 		for (int32 Child : ChildrenOf(Ctx.Package, Index)) MapSubtree(Ctx, Child, Obj);
 	}
 
+	/**
+	 * A reimport reuses the blueprint already in the project. The logic graphs are rebuilt from
+	 * the compiled code, so what an earlier import placed goes: event graph nodes, and function
+	 * bodies (entry and result nodes stay, keeping the signature). A function graph standing
+	 * where the compiled code has an event goes entirely, or the two would clash. Graphs with
+	 * their own schema (anim graphs) are rebuilt by their own builders.
+	 */
+	void ClearRebuiltGraphs(UBlueprint* BP, const TSet<FName>& Events)
+	{
+		auto IsLogic = [](UEdGraph* Graph) { return Graph && Graph->GetSchema() && Graph->GetSchema()->GetClass() == UEdGraphSchema_K2::StaticClass(); };
+		auto ClearNodes = [BP](UEdGraph* Graph, bool bKeepTerminators)
+		{
+			for (UEdGraphNode* N : TArray<UEdGraphNode*>(ObjectPtrDecay(Graph->Nodes)))
+			{
+				// Removing a node can take others with it.
+				if (!N || !Graph->Nodes.Contains(N)) continue;
+				if (bKeepTerminators && Cast<UK2Node_FunctionTerminator>(N)) { N->BreakAllNodeLinks(); continue; }
+				FBlueprintEditorUtils::RemoveNode(BP, N, true);
+			}
+		};
+		for (UEdGraph* Graph : BP->UbergraphPages) if (IsLogic(Graph)) ClearNodes(Graph, false);
+		for (UEdGraph* Graph : TArray<UEdGraph*>(ObjectPtrDecay(BP->FunctionGraphs)))
+		{
+			if (!IsLogic(Graph)) continue;
+			// Overrides the editor will not place as events stay graphs whatever the cooked flags say.
+			const UFunction* Parent = BP->ParentClass ? BP->ParentClass->FindFunctionByName(Graph->GetFName()) : nullptr;
+			const bool bStaysGraph = Parent && !UEdGraphSchema_K2::FunctionCanBePlacedAsEvent(Parent);
+			if (bStaysGraph || !Events.Contains(Graph->GetFName())) { ClearNodes(Graph, true); continue; }
+			FBlueprintEditorUtils::RemoveGraph(BP, Graph, EGraphRemoveFlags::None);
+			// Out of the way, so the graph made again can take its name.
+			if (Graph->GetOuter() == BP) Graph->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+		}
+	}
+
 	/** Function libraries derive from a class the editor will not offer as a blueprint parent. */
 	bool CanParentBlueprint(UClass* Parent)
 	{
@@ -214,9 +248,9 @@ namespace
 			UBlueprint* BP = FindObject<UBlueprint>(Ctx.Package.Package, *AssetName);
 			if (BP && BP->GetClass() != BlueprintClass) BP = nullptr;
 			if (!BP) BP = FKismetEditorUtilities::CreateBlueprint(Parent, Ctx.Package.Package, FName(*AssetName), Type, BlueprintClass, GeneratedClass, TEXT("Refraction"));
-			else if (BP->ParentClass != Parent)
+			else
 			{
-				BP->ParentClass = Parent;
+				if (BP->ParentClass != Parent) BP->ParentClass = Parent;
 			}
 			if (!BP) return nullptr;
 			// References to the cooked class resolve to the generated class.
@@ -228,6 +262,16 @@ namespace
 			UClass* Class = Cast<UClass>(Ctx.Object());
 			UBlueprint* BP = Class ? Cast<UBlueprint>(Class->ClassGeneratedBy) : nullptr;
 			if (!BP) return false;
+			{
+				TSet<FName> Events;
+				for (int32 Child : ChildrenOf(Ctx.Package, Ctx.Index))
+				{
+					const FExportSlot& S = Ctx.Package.Slots[Child];
+					if (S.Type != TEXT("Function") || S.Name == TEXT("UserConstructionScript")) continue;
+					if (S.Json.GetString(TEXT("FunctionFlags")).Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(S.Json)) Events.Add(FName(*S.Name));
+				}
+				ClearRebuiltGraphs(BP, Events);
+			}
 			const FRJ J = Ctx.Json();
 			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
 			const bool bWidgets = Settings.GetBool(TEXT("import_widget_trees"), true);
@@ -467,9 +511,13 @@ namespace
 			const FString FlagsText = F.GetString(TEXT("FunctionFlags"));
 			if (Name.StartsWith(TEXT("ExecuteUbergraph")) || Name.EndsWith(TEXT("__DelegateSignature")) || FlagsText.Contains(TEXT("FUNC_UbergraphFunction"))) return;
 			if (Name.StartsWith(TEXT("OnRep_")) == false && Name.StartsWith(TEXT("BndEvt__"))) return; // component bound events live with their components
+			if (RefractionGraphs::IsTimelineCallback(Name)) return;
 			// Custom events are cooked as plain blueprint events; their script gives them away.
-			const bool bEvent = FlagsText.Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(F);
+			bool bEvent = FlagsText.Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(F);
 			UFunction* Parent = BP->ParentClass ? BP->ParentClass->FindFunctionByName(FName(*Name)) : nullptr;
+			// Some overridable events are functions in the editor: the construction script, and
+			// events with outputs. The compiled code of those is a function body, not a stub.
+			if (bEvent && Parent && !RefractionGraphs::IsEventStub(F) && (Parent->GetFName() == UEdGraphSchema_K2::FN_UserConstructionScript || !UEdGraphSchema_K2::FunctionCanBePlacedAsEvent(Parent))) bEvent = false;
 			if (!Parent)
 			{
 				// Implemented interfaces: their functions already have graphs, their events get event nodes.
@@ -477,7 +525,7 @@ namespace
 				{
 					if (UFunction* Found = I.Interface ? I.Interface->FindFunctionByName(FName(*Name)) : nullptr) { Parent = Found; break; }
 				}
-				if (Parent && FindObject<UEdGraph>(BP, *Name)) return;
+				if (Parent && Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*Name)))) return;
 			}
 
 			if (bEvent)
@@ -501,6 +549,9 @@ namespace
 					EventGraph->AddNode(Node, false, false);
 					return;
 				}
+				// Built once per pass over the blueprint; the event may be there already.
+				for (UEdGraphNode* Existing : EventGraph->Nodes)
+					if (UK2Node_CustomEvent* E = Cast<UK2Node_CustomEvent>(Existing); E && E->CustomFunctionName == FName(*Name)) return;
 				UK2Node_CustomEvent* Node = NewObject<UK2Node_CustomEvent>(EventGraph);
 				Node->CustomFunctionName = FName(*Name);
 				Node->CreateNewGuid();
@@ -512,12 +563,17 @@ namespace
 				for (const FRJ& Param : PropertyList(Ctx, F))
 				{
 					FEdGraphPinType Pin;
-					if (IsParam(Param) && PinTypeFromJson(Ctx, Param, Pin)) Node->CreateUserDefinedPin(FName(*Param.GetString(TEXT("Name"))), Pin, EGPD_Output, false);
+					if (!IsParam(Param) || !PinTypeFromJson(Ctx, Param, Pin)) continue;
+					// Parameters of delegates passed by const reference (hit results and the like).
+					const FString ParamFlags = Param.GetString(TEXT("PropertyFlags"));
+					Pin.bIsReference = ParamFlags.Contains(TEXT("ReferenceParm"));
+					Pin.bIsConst = ParamFlags.Contains(TEXT("ConstParm"));
+					Node->CreateUserDefinedPin(FName(*Param.GetString(TEXT("Name"))), Pin, EGPD_Output, false);
 				}
 				return;
 			}
 
-			if (FindObject<UEdGraph>(BP, *Name)) return;
+			if (Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*Name)))) return;
 			UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, FName(*Name), UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
 			if (Parent)
 			{

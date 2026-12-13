@@ -13,6 +13,8 @@ namespace RefractionGraphs
 {
 	/** Whether a compiled function is an event: a stub that enters the event graph's script. */
 	bool IsEventStub(FRJ FunctionJson);
+	/** Update, finished and event functions of a timeline; made by the timeline's node, not rebuilt. */
+	bool IsTimelineCallback(const FString& Name);
 
 	/**
 	 * Turns the compiled script of every function and of the event graph back into
