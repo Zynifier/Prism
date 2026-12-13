@@ -83,6 +83,7 @@ namespace
 		FRJ Value;             // node value on the class default object
 		FRJ Data;              // AnimNodeData entry
 		UAnimGraphNode_Base* Editor = nullptr;
+		int32 Through = INDEX_NONE; // a node with no editor node: the input pose it is passed through to
 	};
 
 	struct FBinding
@@ -92,6 +93,12 @@ namespace
 		int32 ArrayIndex = INDEX_NONE;
 		FString Source;
 	};
+
+	/** A compiled anim node member: named after its editor node, of a runtime node struct (engine or game). */
+	bool IsNodeMember(const FString& Name, const FString& Type)
+	{
+		return Type.StartsWith(TEXT("AnimNode_")) || (Name.Contains(TEXT("AnimGraphNode_")) && Type.Contains(TEXT("AnimNode_")));
+	}
 
 	class FAnimGraphReader
 	{
@@ -114,9 +121,20 @@ namespace
 			// Cached poses first: any graph may read them.
 			for (int32 I = 0; I < Nodes.Num(); ++I)
 				if (Nodes[I].TypeName == TEXT("AnimNode_SaveCachedPose")) Place(I, AnimGraph, 0);
+			// The roots of states are placed by their state machine; UE4 leaves their names empty too.
+			TSet<int32> StateRoots;
+			for (int32 M = 0; M < Machines_.Num(); ++M)
+			{
+				const FRJ StateList = Machines_[M].Get(TEXT("States"));
+				for (int32 S = 0; S < StateList.Num(); ++S)
+				{
+					const int32 Root = FromMachine(StateList[S].GetInt(TEXT("StateRootNodeIndex"), INDEX_NONE));
+					if (Root != INDEX_NONE) StateRoots.Add(Root);
+				}
+			}
 			for (int32 I = 0; I < Nodes.Num(); ++I)
 			{
-				if (Nodes[I].TypeName != TEXT("AnimNode_Root")) continue;
+				if (Nodes[I].TypeName != TEXT("AnimNode_Root") || StateRoots.Contains(I)) continue;
 				const FString GraphName = FieldValue(I, TEXT("Name")).AsString();
 				if (GraphName.IsEmpty() || GraphName == TEXT("None") || GraphName == TEXT("AnimGraph")) PlaceRoot(I, AnimGraph);
 				else Layers.Add(GraphName);
@@ -149,7 +167,8 @@ namespace
 			{
 				Ctx.Warn(FString::Printf(TEXT("anim graph: %d of %d node(s) not placed, %d link(s) refused, %d binding(s) not restored, %d input(s) computed by blueprint logic not rebuilt%s%s"),
 					Nodes.Num() - Placed, Nodes.Num(), Refused, Unbound, Handlers,
-					Missing.IsEmpty() ? TEXT("") : *(TEXT("; no editor node for ") + FString::Join(Missing.Array(), TEXT(", "))),
+					Missing.IsEmpty() ? TEXT("") : *(TEXT("; no editor node for ") + FString::Join(Missing.Array(), TEXT(", "))
+						+ (PassedThrough.IsEmpty() ? FString() : TEXT(" (the graph passes through ") + FString::Join(PassedThrough.Array(), TEXT(", ")) + TEXT(" to its input pose)"))),
 					Layers.IsEmpty() ? TEXT("") : *(TEXT("; layer graphs not rebuilt: ") + FString::Join(Layers, TEXT(", ")))));
 			}
 			if (!Added.IsEmpty())
@@ -170,6 +189,7 @@ namespace
 		TArray<FBinding> Bindings;
 		TMap<UEdGraph*, TMap<int32, int32>> Rows;
 		TSet<FString> Missing;
+		TSet<FString> PassedThrough;
 		TSet<int32> EnumAsInt;
 		TArray<FString> Added;
 		TArray<FString> Layers;
@@ -202,7 +222,8 @@ namespace
 			{
 				const FString Type = TypeName(P.Get(TEXT("Struct")).GetString(TEXT("ObjectName")));
 				const FString Name = P.GetString(TEXT("Name"));
-				if (P.GetString(TEXT("Type")) != TEXT("StructProperty") || !Type.StartsWith(TEXT("AnimNode_"))) continue;
+				// Game nodes (FortAnimNode_*) count too: pose links index every node member.
+				if (P.GetString(TEXT("Type")) != TEXT("StructProperty") || !IsNodeMember(Name, Type)) continue;
 				NodeByProperty.Add(Name, Nodes.Num());
 				Nodes.Add({ Name, Type, Values.Get(*Name), NodeData[Nodes.Num()], nullptr });
 			}
@@ -324,6 +345,28 @@ namespace
 						Binding.Source = Source[0].GetString(TEXT("Name"));
 						Bindings.Add(Binding);
 					}
+				}
+			}
+
+			// UE4 fast path: each node lists the class members copied into its inputs.
+			for (int32 I = 0; I < Nodes.Num(); ++I)
+			{
+				const FRJ Records = Nodes[I].Value.Get(TEXT("EvaluateGraphExposedInputs")).Get(TEXT("CopyRecords"));
+				for (int32 R = 0; R < Records.Num(); ++R)
+				{
+					const FRJ Record = Records[R];
+					const FString Source = Record.GetString(TEXT("SourcePropertyName"));
+					const FString Sub = Record.GetString(TEXT("SourceSubPropertyName"), TEXT("None"));
+					const FString Dest = Record.Get(TEXT("DestProperty")).GetString(TEXT("ObjectName"));
+					int32 Colon;
+					// Members of struct members and of other objects stay unrestored.
+					if (Source.IsEmpty() || Source == TEXT("None") || Sub != TEXT("None") || Record.GetBool(TEXT("bInstanceIsTarget")) || !Dest.FindLastChar(':', Colon)) { ++Unbound; continue; }
+					FBinding Binding;
+					Binding.Node = I;
+					Binding.Field = Dest.Mid(Colon + 1).LeftChop(1);
+					Binding.ArrayIndex = Dest.StartsWith(TEXT("ArrayProperty'")) ? int32(Record.GetInt(TEXT("DestArrayIndex"), 0)) : INDEX_NONE;
+					Binding.Source = Source;
+					Bindings.Add(Binding);
 				}
 			}
 		}
@@ -481,6 +524,16 @@ namespace
 			Nodes[I].Editor = Editor;
 			ApplyValues(I, Editor);
 			Editor->ReconstructNode();
+			// A new node keeps pins its cooked arrays no longer have (blend times of poses it lacks)
+			// as orphans, which fail the compile; nothing was authored on them.
+			for (int32 P = Editor->Pins.Num() - 1; P >= 0; --P)
+			{
+				UEdGraphPin* Pin = Editor->Pins[P];
+				if (!Pin || !Pin->bOrphanedPin) continue;
+				Pin->BreakAllPinLinks();
+				Editor->Pins.RemoveAt(P);
+				Pin->MarkAsGarbage();
+			}
 			if (UAnimGraphNode_StateMachine* Machine = Cast<UAnimGraphNode_StateMachine>(Editor)) BuildMachine(I, Machine);
 			return Editor;
 		}
@@ -496,8 +549,51 @@ namespace
 
 		void Place(int32 I, UEdGraph* Graph, int32 Depth)
 		{
-			if (Nodes[I].Editor) return;
-			if (Adopt(I, Graph, Depth)) Wire(I, Graph, Depth);
+			if (Nodes[I].Editor || Nodes[I].Through != INDEX_NONE) return;
+			if (Adopt(I, Graph, Depth)) { Wire(I, Graph, Depth); return; }
+			// No editor node (a game node this project lacks): the graph passes through it to its
+			// first input pose, so everything it reads is still rebuilt.
+			TArray<int32> Inputs;
+			PoseLinks(Nodes[I].Value, Inputs);
+			Inputs.Remove(I);
+			if (Inputs.IsEmpty()) return;
+			Nodes[I].Through = Inputs[0];
+			PassedThrough.Add(Nodes[I].TypeName);
+			Place(Inputs[0], Graph, Depth);
+		}
+
+		/** Pose links anywhere in a cooked node value (its struct is not known here). */
+		void PoseLinks(FRJ Value, TArray<int32>& Out) const
+		{
+			if (Value.IsArray())
+			{
+				for (int32 E = 0; E < Value.Num(); ++E) PoseLinks(Value[E], Out);
+				return;
+			}
+			if (!Value.IsObject()) return;
+			for (int32 K = 0; K < Value.Num(); ++K)
+			{
+				const FString& Key = Value.KeyAt(K);
+				if (Key.Equals(TEXT("LinkToCachingNode"), ESearchCase::IgnoreCase)) continue;
+				if (Key.Equals(TEXT("LinkID"), ESearchCase::IgnoreCase))
+				{
+					const int32 Id = int32(Value.At(K).AsInt(INDEX_NONE));
+					if (Nodes.IsValidIndex(Id)) Out.AddUnique(Id);
+					continue;
+				}
+				PoseLinks(Value.At(K), Out);
+			}
+		}
+
+		/** The editor node a pose link ends at, through nodes that are passed through. */
+		UAnimGraphNode_Base* EditorOf(int32 I) const
+		{
+			for (int32 Hop = 0; Hop < 32 && Nodes.IsValidIndex(I); ++Hop)
+			{
+				if (Nodes[I].Editor) return Nodes[I].Editor;
+				I = Nodes[I].Through;
+			}
+			return nullptr;
 		}
 
 		static UEdGraphPin* OutputPose(UEdGraphNode* Node)
@@ -529,7 +625,7 @@ namespace
 					const int32 Child = LinkOf(Array ? Value[E] : Value);
 					if (Child == INDEX_NONE) continue;
 					if (!Nodes[Child].Editor) Place(Child, Graph, Depth + 1);
-					UAnimGraphNode_Base* From = Nodes[Child].Editor;
+					UAnimGraphNode_Base* From = EditorOf(Child);
 					UEdGraphPin* In = Editor->FindPin(Array ? FName(*FString::Printf(TEXT("%s_%d"), *Field, E)) : FName(*Field), EGPD_Input);
 					UEdGraphPin* Out = From && From->GetGraph() == Graph ? OutputPose(From) : nullptr;
 					if (!In || !Out || !Graph->GetSchema()->TryCreateConnection(Out, In)) ++Refused;
@@ -689,10 +785,11 @@ namespace RefractionAnim
 {
 	bool IsCompiledMember(const FString& Name, FRJ Property)
 	{
-		if (Name == TEXT("__AnimBlueprintMutables") || Name.StartsWith(TEXT("AnimBlueprintExtension_")) || Name.StartsWith(TEXT("AnimGraphNode_"))) return true;
+		if (Name == TEXT("__AnimBlueprintMutables") || Name.StartsWith(TEXT("AnimBlueprintExtension_")) || Name.StartsWith(TEXT("AnimGraphNode_"))
+			|| Name.Contains(TEXT("AnimGraphNode_"))) return true;
 		if (!Property) return false;
 		const FString Type = TypeName(Property.Get(TEXT("Struct")).GetString(TEXT("ObjectName")));
-		return Type.StartsWith(TEXT("AnimNode_")) || Type == TEXT("AnimSubsystemInstance");
+		return IsNodeMember(Name, Type) || Type == TEXT("AnimSubsystemInstance");
 	}
 
 	bool IsCompiledFunction(FBuildContext& Ctx, const FString& Name)

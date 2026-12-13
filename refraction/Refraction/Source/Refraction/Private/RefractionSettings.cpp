@@ -166,6 +166,8 @@ FString FRefractionSettings::MapClass(const FString& Name) const
 		{ TEXT("CommonInputActionData"), TEXT("CommonInputActionDataBase") },
 		{ TEXT("CommonActivatablePanel"), TEXT("CommonActivatableWidget") },
 		{ TEXT("CommonButton"), TEXT("CommonButtonBase") },
+		// UE5 merged the blend space base class into the blend space.
+		{ TEXT("BlendSpaceBase"), TEXT("BlendSpace") },
 	};
 	if (const FString* To = Replaced.Find(Name)) return *To;
 	return Name;

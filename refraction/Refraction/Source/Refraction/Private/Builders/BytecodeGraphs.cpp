@@ -19,6 +19,8 @@
 #include "AnimGraphNode_Base.h"
 #include "AnimGraphNode_BlendListByInt.h"
 #include "UObject/CoreRedirects.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogRefractionGraphs, Log, All);
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "EdGraph/EdGraph.h"
@@ -26,6 +28,7 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Kismet/KismetMathLibrary.h"
 #include "K2Node_AddDelegate.h"
 #include "K2Node_BreakStruct.h"
 #include "K2Node_CallArrayFunction.h"
@@ -139,6 +142,7 @@ namespace
 		TArray<UEdGraphNode*> Created;
 		TMap<FString, int32> Unsupported; // what could not be rebuilt -> times
 		int32 FailedLinks = 0;
+		FRJ Defaults; // properties of the cooked class defaults object, read on first use
 	};
 
 	/** One graph being read back from one compiled function. */
@@ -262,10 +266,59 @@ namespace
 			return Node;
 		}
 
+		void Discard(UEdGraphNode* N)
+		{
+			S.Created.Remove(N);
+			N->BreakAllNodeLinks();
+			Graph->RemoveNode(N);
+		}
+
+		/**
+		 * A value the compiled code used as another type: an enum (byte) read as an int (a blend by
+		 * enum rebuilt as a blend by int), or an object as one of its subclasses (a variable whose
+		 * declared class this engine no longer has). Returns the converted output, or null.
+		 */
+		UEdGraphPin* Convert(UEdGraphPin* From, UEdGraphPin* To)
+		{
+			const FName FromCat = From->PinType.PinCategory, ToCat = To->PinType.PinCategory;
+			if (From->Direction != EGPD_Output || To->Direction != EGPD_Input || From->PinType.IsContainer() || To->PinType.IsContainer()) return nullptr;
+			if (FromCat == UEdGraphSchema_K2::PC_Byte && ToCat == UEdGraphSchema_K2::PC_Int)
+			{
+				UFunction* F = UKismetMathLibrary::StaticClass()->FindFunctionByName(GET_FUNCTION_NAME_CHECKED(UKismetMathLibrary, Conv_ByteToInt));
+				if (!F) return nullptr;
+				UK2Node_CallFunction* N = Make<UK2Node_CallFunction>([&](UK2Node_CallFunction* C) { C->SetFromFunction(F); });
+				UEdGraphPin* In = nullptr;
+				for (UEdGraphPin* Pin : N->Pins) if (Pin->Direction == EGPD_Input && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Byte) In = Pin;
+				// An enum pin does not connect to a plain byte: the byte reads its value directly.
+				if (In && S.K2->TryCreateConnection(From, In)) return N->GetReturnValuePin();
+				Discard(N);
+				return nullptr;
+			}
+			if (FromCat == UEdGraphSchema_K2::PC_Object && ToCat == UEdGraphSchema_K2::PC_Object)
+			{
+				UClass* FromClass = Cast<UClass>(From->PinType.PinSubCategoryObject.Get());
+				UClass* ToClass = Cast<UClass>(To->PinType.PinSubCategoryObject.Get());
+				if (!ToClass || (FromClass && !ToClass->IsChildOf(FromClass))) return nullptr;
+				UK2Node_DynamicCast* N = Make<UK2Node_DynamicCast>([&](UK2Node_DynamicCast* C) { C->TargetType = ToClass; C->SetPurity(true); });
+				if (S.K2->TryCreateConnection(From, N->GetCastSourcePin())) return N->GetCastResultPin();
+				Discard(N);
+				return nullptr;
+			}
+			return nullptr;
+		}
+
 		void Link(UEdGraphPin* From, UEdGraphPin* To)
 		{
 			if (!From || !To) return;
-			if (!S.K2->TryCreateConnection(From, To)) ++S.FailedLinks;
+			if (S.K2->TryCreateConnection(From, To)) return;
+			// Conversions the compiled code did without a node.
+			if (UEdGraphPin* Converted = Convert(From, To)) if (S.K2->TryCreateConnection(Converted, To)) return;
+			++S.FailedLinks;
+			const FPinConnectionResponse Why = S.K2->CanCreateConnection(From, To);
+			UE_LOG(LogRefractionGraphs, Verbose, TEXT("link refused %s.%s (%s %s) -> %s.%s (%s %s): %s"),
+				*From->GetOwningNode()->GetName(), *From->PinName.ToString(), *From->PinType.PinCategory.ToString(), *GetNameSafe(From->PinType.PinSubCategoryObject.Get()),
+				*To->GetOwningNode()->GetName(), *To->PinName.ToString(), *To->PinType.PinCategory.ToString(), *GetNameSafe(To->PinType.PinSubCategoryObject.Get()),
+				*Why.Message.ToString());
 		}
 
 		/** Puts a value into an input pin: a wire, the default value, or nothing for self. */
@@ -493,6 +546,29 @@ namespace
 		}
 
 		/** Writes a value where the compiled code wrote it. */
+		/**
+		 * UE5 refuses an asset player without an asset at compile time even when its asset input is
+		 * wired; UE4 let blueprint logic fill it in every update. An empty asset fed from one of the
+		 * blueprint's variables gets that variable's default: what the node played until the
+		 * variable changed.
+		 */
+		void FillEmptyAsset(UAnimGraphNode_Base* Node, FName Member, const FValue& Value)
+		{
+			UK2Node_VariableGet* Get = Value.Pin ? Cast<UK2Node_VariableGet>(Value.Pin->GetOwningNode()) : nullptr;
+			FStructProperty* NodeProperty = Node->GetFNodeProperty();
+			FObjectPropertyBase* Asset = NodeProperty ? FindFProperty<FObjectPropertyBase>(NodeProperty->Struct, Member) : nullptr;
+			if (!Get || !Get->VariableReference.IsSelfContext() || !Asset) return;
+			void* Memory = Asset->ContainerPtrToValuePtr<void>(NodeProperty->ContainerPtrToValuePtr<void>(Node));
+			if (Asset->GetObjectPropertyValue(Memory)) return;
+			if (!S.Defaults.IsValid())
+			{
+				const FString Name = TEXT("Default__") + S.Ctx.Slot().SourceName;
+				for (const FExportSlot& Slot : S.Ctx.Package.Slots) if (Slot.SourceName == Name) S.Defaults = Slot.Json.Get(TEXT("Properties"));
+			}
+			UObject* Default = Resolve(S.Defaults.Get(*Get->VariableReference.GetMemberName().ToString()));
+			if (Default && Default->IsA(Asset->PropertyClass)) Asset->SetObjectPropertyValue(Memory, Default);
+		}
+
 		/** The input pin of an anim node member, shown as a pin if it was not. */
 		static UEdGraphPin* ExposeInput(UAnimGraphNode_Base* Node, FName Member)
 		{
@@ -567,6 +643,7 @@ namespace
 						{
 							Give(Value, Pin);
 							++AnimInputs;
+							FillEmptyAsset(*Node, Member, Value);
 						}
 						else Unsupported(TEXT("anim node input ") + Member.ToString());
 						return;
@@ -671,8 +748,49 @@ namespace
 			return nullptr;
 		}
 
+		/** Array_Set on an anim node's array input (blend weights...): the element's own pin. */
+		bool PlaceAnimArraySet(FRJ E)
+		{
+			if (!AnimNodes) return false;
+			const FRJ Named = E.Get(TEXT("Function"));
+			if ((Named.IsString() ? Named.AsString() : LeafName(Named.GetString(TEXT("ObjectName")))) != TEXT("Array_Set")) return false;
+			const FRJ Args = E.Get(TEXT("Parameters"));
+			const FRJ Array = Args[0];
+			if (Token(Array) != TEXT("EX_StructMemberContext")) return false;
+			const FRJ NodeExpr = Array.Get(TEXT("StructExpression"));
+			UAnimGraphNode_Base* const* Node = Token(NodeExpr) == TEXT("EX_InstanceVariable") ? AnimNodes->Find(PropertyName(NodeExpr.Get(TEXT("Variable")))) : nullptr;
+			if (!Node || !*Node) return false;
+			const FString Member = PropertyName(Array.Get(TEXT("Property")));
+			const FRJ Index = Args[1];
+			const FString IndexToken = Token(Index);
+			int32 Element = INDEX_NONE;
+			if (IndexToken == TEXT("EX_IntConst")) Element = int32(Index.GetInt(TEXT("Value"), INDEX_NONE));
+			else if (IndexToken == TEXT("EX_IntZero")) Element = 0;
+			else if (IndexToken == TEXT("EX_IntOne")) Element = 1;
+			else if (IndexToken == TEXT("EX_IntConstByte")) Element = int32(Index.GetInt(TEXT("Value"), INDEX_NONE));
+			const FName ElementPin(*FString::Printf(TEXT("%s_%d"), *Member, Element));
+			UEdGraphPin* Pin = Element != INDEX_NONE ? (*Node)->FindPin(ElementPin, EGPD_Input) : nullptr;
+			if (!Pin && Element != INDEX_NONE)
+			{
+				// Array inputs list one optional pin per element.
+				bool bShown = false;
+				for (FOptionalPinFromProperty& Optional : (*Node)->ShowPinForProperties)
+					if (Optional.PropertyName == FName(*Member) && (Optional.bCanToggleVisibility || Optional.bShowPin)) { Optional.bShowPin = true; bShown = true; }
+				if (bShown)
+				{
+					(*Node)->ReconstructNode();
+					Pin = (*Node)->FindPin(ElementPin, EGPD_Input);
+				}
+			}
+			if (!Pin) { Unsupported(TEXT("anim node input ") + Member); return true; }
+			Give(Read(Args[2]), Pin);
+			++AnimInputs;
+			return true;
+		}
+
 		UK2Node* PlaceCall(FRJ E, const FValue* Target)
 		{
+			if (PlaceAnimArraySet(E)) return nullptr;
 			const FString T = Token(E);
 			UFunction* F = ResolveFunction(E, Target);
 			if (!F)
@@ -1282,8 +1400,13 @@ namespace RefractionGraphs
 			TMap<FString, int32> Unwired; // node type -> count
 			auto NodeType = [](const FString& Handler)
 			{
-				int32 At = Handler.Find(TEXT("_AnimGraphNode_"));
-				FString Type = At == INDEX_NONE ? FString(TEXT("unknown node")) : Handler.Mid(At + 1);
+				// ..._<Prefix>AnimGraphNode_<Type>_<hash>[_<n>]
+				const int32 At = Handler.Find(TEXT("AnimGraphNode_"));
+				int32 Start = INDEX_NONE;
+				if (At != INDEX_NONE) Handler.Left(At).FindLastChar('_', Start);
+				FString Type = At == INDEX_NONE ? FString(TEXT("unknown node")) : Handler.Mid(Start + 1);
+				int32 Number;
+				if (Type.FindLastChar('_', Number) && Type.Mid(Number + 1).IsNumeric() && Type.Len() - Number <= 4) Type.LeftInline(Number);
 				int32 Hash;
 				if (Type.FindLastChar('_', Hash) && Type.Len() - Hash == 33) Type = Type.Left(Hash);
 				return Type;
@@ -1307,8 +1430,13 @@ namespace RefractionGraphs
 				// The function is named after the node it feeds: ..._<node member>.
 				UAnimGraphNode_Base* Target = nullptr;
 				int32 Longest = 0;
+				// A node with several such functions numbers them: ..._<node member>_<n>.
+				FString Handler = Slot.Name;
+				int32 Last;
+				if (Handler.FindLastChar('_', Last) && Last + 1 < Handler.Len() && Handler.Mid(Last + 1).IsNumeric() && Handler.Len() - Last <= 4)
+					Handler.LeftInline(Last);
 				for (const TPair<FString, UAnimGraphNode_Base*>& N : AnimNodes)
-					if (N.Key.Len() > Longest && Slot.Name.EndsWith(TEXT("_") + N.Key)) { Target = N.Value; Longest = N.Key.Len(); }
+					if (N.Key.Len() > Longest && (Slot.Name.EndsWith(TEXT("_") + N.Key) || Handler.EndsWith(TEXT("_") + N.Key))) { Target = N.Value; Longest = N.Key.Len(); }
 				if (!Target) Target = AnimTarget(Slot.Json.Get(TEXT("ScriptBytecode")), AnimNodes);
 				if (!Target || !Target->GetGraph()) { Unwired.FindOrAdd(NodeType(Slot.Name) + TEXT(" (not placed)"))++; continue; }
 				FBytecodeGraph G(S, Target->GetGraph(), Code, bInUbergraph, Slot.Name);
@@ -1317,6 +1445,18 @@ namespace RefractionGraphs
 				if (G.AnimInputs > 0) ++Wired;
 				else Unwired.FindOrAdd(NodeType(Slot.Name))++;
 				ArrangeFrom(TArray<UEdGraphNode*>{ Target });
+			}
+			// Showing pins reconstructs nodes; pins that went away stay as orphans, which fail the compile.
+			for (const TPair<FString, UAnimGraphNode_Base*>& N : AnimNodes)
+			{
+				for (int32 P = N.Value->Pins.Num() - 1; P >= 0; --P)
+				{
+					UEdGraphPin* Pin = N.Value->Pins[P];
+					if (!Pin || !Pin->bOrphanedPin) continue;
+					Pin->BreakAllPinLinks();
+					N.Value->Pins.RemoveAt(P);
+					Pin->MarkAsGarbage();
+				}
 			}
 			if (Wired < Total)
 			{
@@ -1446,8 +1586,10 @@ namespace RefractionGraphs
 		const UEdGraphSchema_K2* K2 = GetDefault<UEdGraphSchema_K2>();
 		// Errors named by the compiler log, traced back from intermediate nodes to the graph's own.
 		TSet<UEdGraphNode*> Blamed;
+		TArray<FString> Errors; // distinct error texts of the last compile
 		auto Compile = [&]()
 		{
+			Errors.Reset();
 			FCompilerResultsLog Log;
 			Log.SetSilentMode(true);
 			FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection, &Log);
@@ -1455,6 +1597,7 @@ namespace RefractionGraphs
 			for (const TSharedRef<FTokenizedMessage>& Message : Log.Messages)
 			{
 				if (Message->GetSeverity() > EMessageSeverity::Error) continue;
+				Errors.AddUnique(Message->ToText().ToString().Left(160));
 				for (const TSharedRef<IMessageToken>& Token : Message->GetMessageTokens())
 				{
 					if (Token->GetType() != EMessageToken::EdGraph) continue;
@@ -1499,8 +1642,10 @@ namespace RefractionGraphs
 		if (BP->Status == BS_Error && !bOurs)
 		{
 			// What is left comes from elsewhere (the widget tree, a missing parent): the graphs stay.
-			Ctx.Warn(FString::Printf(TEXT("%s: compile errors remain outside the rebuilt graphs%s"), *BP->GetName(),
-				Removed > 0 ? *FString::Printf(TEXT("; %d rebuilt node(s) did not compile and were taken out"), Removed) : TEXT("")));
+			TArray<FString> First(Errors.GetData(), FMath::Min(Errors.Num(), 3));
+			Ctx.Warn(FString::Printf(TEXT("%s: compile errors remain outside the rebuilt graphs%s; %d error(s), first: %s"), *BP->GetName(),
+				Removed > 0 ? *FString::Printf(TEXT("; %d rebuilt node(s) did not compile and were taken out"), Removed) : TEXT(""),
+				Errors.Num(), *FString::Join(First, TEXT(" | "))));
 		}
 		else if (BP->Status == BS_Error)
 		{

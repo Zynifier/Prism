@@ -357,7 +357,6 @@ namespace
 			{
 				AnimNodes = RefractionAnim::Rebuild(Ctx, Anim);
 				FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
-				if (BP->Status == BS_Error) Ctx.Warn(TEXT("anim graph: the rebuilt blueprint does not compile; open it to see which nodes"));
 			}
 
 			// Logic: the compiled script turned back into graph nodes, now that the class has
@@ -366,7 +365,9 @@ namespace
 			{
 				TArray<UEdGraphNode*> Created = RefractionGraphs::Rebuild(Ctx, BP, AnimNodes);
 				if (Created.Num() > 0) RefractionGraphs::CompileAndPrune(Ctx, BP, Created);
+				else if (AnimNodes.Num() > 0 && BP->Status == BS_Error) Ctx.Warn(TEXT("anim graph: the rebuilt blueprint does not compile; open it to see which nodes"));
 			}
+			else if (AnimNodes.Num() > 0 && BP->Status == BS_Error) Ctx.Warn(TEXT("anim graph: the rebuilt blueprint does not compile; open it to see which nodes"));
 
 			// Class defaults: default subobjects first, then the defaults object itself.
 			UObject* CDO = BP->GeneratedClass ? BP->GeneratedClass->GetDefaultObject() : nullptr;
