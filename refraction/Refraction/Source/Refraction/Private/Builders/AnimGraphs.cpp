@@ -98,6 +98,13 @@ namespace
 	public:
 		FAnimGraphReader(FBuildContext& InCtx, UAnimBlueprint* InBP) : Ctx(InCtx), BP(InBP) {}
 
+		TMap<FString, UAnimGraphNode_Base*> EditorNodes() const
+		{
+			TMap<FString, UAnimGraphNode_Base*> Out;
+			for (const FNodeEntry& N : Nodes) if (N.Editor) Out.Add(N.Property, N.Editor);
+			return Out;
+		}
+
 		void Run()
 		{
 			if (!Load()) return;
@@ -129,9 +136,13 @@ namespace
 
 			int32 Placed = 0;
 			for (const FNodeEntry& Node : Nodes) Placed += Node.Editor != nullptr;
+			// Inputs computed by blueprint logic are wired by the logic rebuild; counted here only
+			// when that is turned off.
 			int32 Handlers = 0;
-			for (const FExportSlot& Slot : Ctx.Package.Slots)
-				if (Slot.Type == TEXT("Function") && Slot.OuterIndex == Ctx.Index && Slot.SourceName.StartsWith(TEXT("EvaluateGraphExposedInputs_"))) ++Handlers;
+			const FRJ BPSettings = Ctx.Settings().Section(TEXT("blueprints"));
+			if (!BPSettings.GetBool(TEXT("import_logic"), true) || !BPSettings.GetBool(TEXT("import_functions"), true))
+				for (const FExportSlot& Slot : Ctx.Package.Slots)
+					if (Slot.Type == TEXT("Function") && Slot.OuterIndex == Ctx.Index && Slot.SourceName.StartsWith(TEXT("EvaluateGraphExposedInputs_"))) ++Handlers;
 			UE_LOG(LogRefractionAnim, Display, TEXT("%s: rebuilt %d/%d anim nodes, %d state machine(s), %d state(s), %d transition(s), %d binding(s)"),
 				*BP->GetName(), Placed, Nodes.Num(), Machines, States, Transitions, Bound);
 			if (Placed < Nodes.Num() || Refused || Unbound || Handlers || !Missing.IsEmpty() || !Layers.IsEmpty())
@@ -694,8 +705,10 @@ namespace RefractionAnim
 		return false;
 	}
 
-	void Rebuild(FBuildContext& Ctx, UAnimBlueprint* BP)
+	TMap<FString, UAnimGraphNode_Base*> Rebuild(FBuildContext& Ctx, UAnimBlueprint* BP)
 	{
-		FAnimGraphReader(Ctx, BP).Run();
+		FAnimGraphReader Reader(Ctx, BP);
+		Reader.Run();
+		return Reader.EditorNodes();
 	}
 }

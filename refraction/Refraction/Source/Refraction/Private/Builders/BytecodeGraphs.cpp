@@ -16,6 +16,9 @@
 
 #include "Builders/BytecodeGraphs.h"
 #include "Builders/BuilderUtils.h"
+#include "AnimGraphNode_Base.h"
+#include "AnimGraphNode_BlendListByInt.h"
+#include "UObject/CoreRedirects.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "EdGraph/EdGraph.h"
@@ -93,14 +96,6 @@ namespace
 		return Name.StartsWith(TEXT("CallFunc_")) || Name.StartsWith(TEXT("K2Node_")) || Name.StartsWith(TEXT("Temp_"));
 	}
 
-	/** Name of a property pointer: {"Owner","Property":{"Name"}} or {"Path":[...]}. */
-	FString PropertyName(FRJ Pointer)
-	{
-		if (FRJ P = Pointer.Get(TEXT("Property"))) return P.GetString(TEXT("Name"));
-		const FRJ Path = Pointer.Get(TEXT("Path"));
-		return Path.Num() > 0 ? Path[Path.Num() - 1].AsString() : FString();
-	}
-
 	/** "Type'Outer:Name'" -> "Name". */
 	FString LeafName(const FString& ObjectName)
 	{
@@ -110,6 +105,23 @@ namespace
 		int32 Sep;
 		if (Inner.FindLastChar(':', Sep) || Inner.FindLastChar('.', Sep)) Inner = Inner.Mid(Sep + 1);
 		return Inner;
+	}
+
+	/**
+	 * Name of a property pointer: {"Owner","Property":{"Name"}} or {"Path":[...]} (UE4.25+);
+	 * the property itself {"Type","Name"} or a reference {"ObjectName":"Type'Outer:Name'"} (older).
+	 */
+	FString PropertyName(FRJ Pointer)
+	{
+		if (FRJ P = Pointer.Get(TEXT("Property"))) return P.GetString(TEXT("Name"));
+		const FRJ Path = Pointer.Get(TEXT("Path"));
+		if (Path.Num() > 0) return Path[Path.Num() - 1].AsString();
+		if (Pointer.IsObject())
+		{
+			if (FRJ Name = Pointer.Get(TEXT("Name")); Name.IsString()) return Name.AsString();
+			if (FRJ Object = Pointer.Get(TEXT("ObjectName")); Object.IsString()) return LeafName(Object.AsString());
+		}
+		return FString();
 	}
 
 	FString Number(double V) { return FString::SanitizeFloat(V); }
@@ -147,6 +159,9 @@ namespace
 		TSet<FString> Missed;           // temporaries read on a path that never wrote them
 		UK2Node_FunctionEntry* Entry = nullptr;
 		UK2Node_FunctionResult* Result = nullptr;
+		/** Anim nodes by cooked member name: assignments to their members feed their input pins. */
+		const TMap<FString, UAnimGraphNode_Base*>* AnimNodes = nullptr;
+		int32 AnimInputs = 0;
 
 		/** Rebuilds execution from Offset onwards; returns the first node's execution input. */
 		UEdGraphPin* Walk(int32 Start, TMap<FString, FValue> Outs, int32 Column)
@@ -443,9 +458,21 @@ namespace
 		}
 
 		/** Owner class of a "Path" property pointer, or the class an object value has. */
+		/** What declares a member: its resolved owner, or for an older "Type'Owner:Name'" reference to a native member, that owner. */
+		UStruct* DeclaringStruct(FRJ Pointer)
+		{
+			if (UStruct* Owner = Cast<UStruct>(Resolve(Pointer.Get(TEXT("ResolvedOwner"))))) return Owner;
+			const FString Object = Pointer.GetString(TEXT("ObjectName"));
+			const FString Package = Pointer.GetString(TEXT("ObjectPath"));
+			int32 Quote, Colon;
+			if (!Package.StartsWith(TEXT("/Script/")) || !Object.FindChar('\'', Quote) || !Object.FindLastChar(':', Colon) || Colon < Quote) return nullptr;
+			const FString Owner = Object.Mid(Quote + 1, Colon - Quote - 1);
+			return FindObject<UStruct>(nullptr, *(Package + TEXT(".") + Owner));
+		}
+
 		UClass* OwnerOf(FRJ Pointer, const FValue* Target)
 		{
-			if (UClass* C = Cast<UClass>(Resolve(Pointer.Get(TEXT("ResolvedOwner"))))) return C;
+			if (UClass* C = Cast<UClass>(DeclaringStruct(Pointer))) return C;
 			if (Target) if (UClass* C = ClassOf(*Target)) return C;
 			return S.Class;
 		}
@@ -466,6 +493,23 @@ namespace
 		}
 
 		/** Writes a value where the compiled code wrote it. */
+		/** The input pin of an anim node member, shown as a pin if it was not. */
+		static UEdGraphPin* ExposeInput(UAnimGraphNode_Base* Node, FName Member)
+		{
+			// A blend by enum whose enum is missing was rebuilt as a blend by int.
+			if (Member == TEXT("ActiveEnumValue") && Node->IsA<UAnimGraphNode_BlendListByInt>()) Member = TEXT("ActiveChildIndex");
+			if (UEdGraphPin* Pin = Node->FindPin(Member, EGPD_Input)) return Pin;
+			for (FOptionalPinFromProperty& Optional : Node->ShowPinForProperties)
+			{
+				if (Optional.PropertyName != Member) continue;
+				if (!Optional.bCanToggleVisibility && !Optional.bShowPin) return nullptr;
+				Optional.bShowPin = true;
+				Node->ReconstructNode();
+				return Node->FindPin(Member, EGPD_Input);
+			}
+			return nullptr;
+		}
+
 		void Assign(FRJ Dest, const FValue& Value)
 		{
 			const FString T = Token(Dest);
@@ -511,9 +555,26 @@ namespace
 			}
 			else if (T == TEXT("EX_StructMemberContext"))
 			{
+				// An anim node's input computed by blueprint logic: wire the value to its pin.
+				if (AnimNodes)
+				{
+					const FRJ NodeExpr = Dest.Get(TEXT("StructExpression"));
+					UAnimGraphNode_Base* const* Node = Token(NodeExpr) == TEXT("EX_InstanceVariable") ? AnimNodes->Find(PropertyName(NodeExpr.Get(TEXT("Variable")))) : nullptr;
+					if (Node && *Node)
+					{
+						const FName Member(*PropertyName(Dest.Get(TEXT("Property"))));
+						if (UEdGraphPin* Pin = ExposeInput(*Node, Member))
+						{
+							Give(Value, Pin);
+							++AnimInputs;
+						}
+						else Unsupported(TEXT("anim node input ") + Member.ToString());
+						return;
+					}
+				}
 				// One member of a struct variable: a "set members" node showing only that member.
 				const FRJ Member = Dest.Get(TEXT("Property"));
-				UScriptStruct* Struct = Cast<UScriptStruct>(Resolve(Member.Get(TEXT("ResolvedOwner"))));
+				UScriptStruct* Struct = Cast<UScriptStruct>(DeclaringStruct(Member));
 				const FName Name(*PropertyName(Member));
 				if (!Struct) { Unsupported(TEXT("member of an unknown struct")); return; }
 				// A temporary struct filled member by member is a "make" node.
@@ -599,7 +660,15 @@ namespace
 				Owner = FindObject<UClass>(nullptr, *ClassPath);
 				if (!Owner && !Path.StartsWith(TEXT("/Script/"))) Owner = LoadObject<UClass>(nullptr, *ClassPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
 			}
-			return Owner ? Owner->FindFunctionByName(FName(*Name)) : nullptr;
+			if (!Owner) return nullptr;
+			if (UFunction* Found = Owner->FindFunctionByName(FName(*Name))) return Found;
+			// Renamed since (UE5 made float math double): the engine's redirects, then the plain rename.
+			const FCoreRedirectObjectName Old(FName(*Name), FName(*Owner->GetName()), FName(*Owner->GetOutermost()->GetName()));
+			const FCoreRedirectObjectName New = FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Function, Old);
+			if (New != Old) if (UFunction* Found = Owner->FindFunctionByName(New.ObjectName)) return Found;
+			if (Name.Contains(TEXT("Float")))
+				if (UFunction* Found = Owner->FindFunctionByName(FName(*Name.Replace(TEXT("Float"), TEXT("Double"))))) return Found;
+			return nullptr;
 		}
 
 		UK2Node* PlaceCall(FRJ E, const FValue* Target)
@@ -733,7 +802,7 @@ namespace
 			if (T == TEXT("EX_StructMemberContext"))
 			{
 				const FRJ Member = E.Get(TEXT("Property"));
-				UScriptStruct* Struct = Cast<UScriptStruct>(Resolve(Member.Get(TEXT("ResolvedOwner"))));
+				UScriptStruct* Struct = Cast<UScriptStruct>(DeclaringStruct(Member));
 				const FString Name = PropertyName(Member);
 				if (!Struct) { Unsupported(TEXT("member of an unknown struct")); return FValue(); }
 				const FValue Whole = Read(E.Get(TEXT("StructExpression")));
@@ -1057,14 +1126,10 @@ namespace
 	}
 
 	/** Lays pure nodes out to the left of the nodes reading them. */
-	void Arrange(const TArray<UEdGraphNode*>& Nodes)
+	/** Lays the nodes feeding `Seeds` out to their left, breadth first. */
+	void ArrangeFrom(TArray<UEdGraphNode*> Queue)
 	{
-		TSet<UEdGraphNode*> Placed;
-		TArray<UEdGraphNode*> Queue;
-		for (UEdGraphNode* N : Nodes)
-		{
-			if (ExecIn(N) || ExecOut(N) || Cast<UK2Node_Event>(N) || Cast<UK2Node_FunctionTerminator>(N)) { Placed.Add(N); Queue.Add(N); }
-		}
+		TSet<UEdGraphNode*> Placed(Queue);
 		for (int32 Q = 0; Q < Queue.Num(); ++Q)
 		{
 			UEdGraphNode* Consumer = Queue[Q];
@@ -1084,6 +1149,50 @@ namespace
 			}
 		}
 	}
+
+	void Arrange(const TArray<UEdGraphNode*>& Nodes)
+	{
+		TArray<UEdGraphNode*> Seeds;
+		for (UEdGraphNode* N : Nodes)
+		{
+			if (ExecIn(N) || ExecOut(N) || Cast<UK2Node_Event>(N) || Cast<UK2Node_FunctionTerminator>(N)) Seeds.Add(N);
+		}
+		ArrangeFrom(MoveTemp(Seeds));
+	}
+
+	/** Where a function computing anim node inputs enters the ubergraph (UE4 compiles them as stubs). */
+	int32 HandlerEntry(FRJ Code)
+	{
+		for (int32 I = 0; I < Code.Num(); ++I)
+		{
+			const FRJ St = Code[I];
+			if (!IsCall(Token(St))) continue;
+			const FRJ Function = St.Get(TEXT("Function"));
+			const FString Name = Function.IsString() ? Function.AsString() : LeafName(Function.GetString(TEXT("ObjectName")));
+			if (!IsUbergraphName(Name)) continue;
+			return (int32)St.Get(TEXT("Parameters"))[0].GetInt(TEXT("Value"), INDEX_NONE);
+		}
+		return INDEX_NONE;
+	}
+
+	/** The anim node a function computing node inputs writes to. */
+	UAnimGraphNode_Base* AnimTarget(FRJ E, const TMap<FString, UAnimGraphNode_Base*>& AnimNodes)
+	{
+		if (E.IsArray())
+		{
+			for (int32 I = 0; I < E.Num(); ++I) if (UAnimGraphNode_Base* N = AnimTarget(E[I], AnimNodes)) return N;
+			return nullptr;
+		}
+		if (!E.IsObject()) return nullptr;
+		if (Token(E) == TEXT("EX_StructMemberContext"))
+		{
+			const FRJ NodeExpr = E.Get(TEXT("StructExpression"));
+			if (Token(NodeExpr) == TEXT("EX_InstanceVariable"))
+				if (UAnimGraphNode_Base* const* N = AnimNodes.Find(PropertyName(NodeExpr.Get(TEXT("Variable"))))) return *N;
+		}
+		for (int32 I = 0; I < E.Num(); ++I) if (UAnimGraphNode_Base* N = AnimTarget(E.At(I), AnimNodes)) return N;
+		return nullptr;
+	}
 }
 
 namespace RefractionGraphs
@@ -1093,7 +1202,7 @@ namespace RefractionGraphs
 		return StubEntry(FunctionJson.Get(TEXT("ScriptBytecode"))) != INDEX_NONE;
 	}
 
-	TArray<UEdGraphNode*> Rebuild(FBuildContext& Ctx, UBlueprint* BP)
+	TArray<UEdGraphNode*> Rebuild(FBuildContext& Ctx, UBlueprint* BP, const TMap<FString, UAnimGraphNode_Base*>& AnimNodes)
 	{
 		FShared S{ Ctx, BP, BP->GeneratedClass, GetDefault<UEdGraphSchema_K2>() };
 		if (!S.Class) return {};
@@ -1162,6 +1271,58 @@ namespace RefractionGraphs
 			if (G.Result)
 			{
 				G.Result->NodePosX = FMath::Max(G.Result->NodePosX, 360 * 8);
+			}
+		}
+
+		// Anim node inputs computed by blueprint logic: one compiled function per node, read back
+		// into the graph holding that node and wired to its input pins.
+		if (AnimNodes.Num() > 0)
+		{
+			int32 Total = 0, Wired = 0;
+			TMap<FString, int32> Unwired; // node type -> count
+			auto NodeType = [](const FString& Handler)
+			{
+				int32 At = Handler.Find(TEXT("_AnimGraphNode_"));
+				FString Type = At == INDEX_NONE ? FString(TEXT("unknown node")) : Handler.Mid(At + 1);
+				int32 Hash;
+				if (Type.FindLastChar('_', Hash) && Type.Len() - Hash == 33) Type = Type.Left(Hash);
+				return Type;
+			};
+			for (int32 I : Functions)
+			{
+				const FExportSlot& Slot = Ctx.Package.Slots[I];
+				if (!Slot.Name.StartsWith(TEXT("EvaluateGraphExposedInputs_"))) continue;
+				++Total;
+				// UE5 compiles the code into the function; UE4 into the ubergraph, entered by a stub.
+				FRJ Code = Slot.Json.Get(TEXT("ScriptBytecode"));
+				int32 Start = 0;
+				bool bInUbergraph = false;
+				const int32 Entry = HandlerEntry(Code);
+				if (Entry != INDEX_NONE && Ubergraph != INDEX_NONE)
+				{
+					Code = Ctx.Package.Slots[Ubergraph].Json.Get(TEXT("ScriptBytecode"));
+					Start = Entry;
+					bInUbergraph = true;
+				}
+				// The function is named after the node it feeds: ..._<node member>.
+				UAnimGraphNode_Base* Target = nullptr;
+				int32 Longest = 0;
+				for (const TPair<FString, UAnimGraphNode_Base*>& N : AnimNodes)
+					if (N.Key.Len() > Longest && Slot.Name.EndsWith(TEXT("_") + N.Key)) { Target = N.Value; Longest = N.Key.Len(); }
+				if (!Target) Target = AnimTarget(Slot.Json.Get(TEXT("ScriptBytecode")), AnimNodes);
+				if (!Target || !Target->GetGraph()) { Unwired.FindOrAdd(NodeType(Slot.Name) + TEXT(" (not placed)"))++; continue; }
+				FBytecodeGraph G(S, Target->GetGraph(), Code, bInUbergraph, Slot.Name);
+				G.AnimNodes = &AnimNodes;
+				G.Walk(Start, {}, 0);
+				if (G.AnimInputs > 0) ++Wired;
+				else Unwired.FindOrAdd(NodeType(Slot.Name))++;
+				ArrangeFrom(TArray<UEdGraphNode*>{ Target });
+			}
+			if (Wired < Total)
+			{
+				TArray<FString> Parts;
+				for (const TPair<FString, int32>& U : Unwired) Parts.Add(FString::Printf(TEXT("%s x%d"), *U.Key, U.Value));
+				Ctx.Warn(FString::Printf(TEXT("anim graph: inputs computed by blueprint logic were wired for %d of %d node(s); not wired: %s"), Wired, Total, *FString::Join(Parts, TEXT(", "))));
 			}
 		}
 

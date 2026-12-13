@@ -121,11 +121,18 @@ namespace
 			// Additive data Prism could not rebuild on a base sequence: rebuild it on the reference pose.
 			const bool bAdditive = Seq->AdditiveAnimType != AAT_None;
 			// Cooking drops the base sequence; without it the deltas are kept against the reference pose.
-			const bool bLostBase = (Seq->RefPoseType == ABPT_AnimFrame || Seq->RefPoseType == ABPT_AnimScaled) && !Seq->RefPoseSeq;
+			// A sequence that is additive against one of its own frames has lost that frame too: its
+			// cooked keys are already the deltas. On the reference pose they give the same additive.
+			const bool bLostBase = (Seq->RefPoseType == ABPT_AnimFrame || Seq->RefPoseType == ABPT_AnimScaled)
+				&& (!Seq->RefPoseSeq || Seq->RefPoseSeq == Seq);
 			const bool bRebuildOnRefPose = bAdditive && !bAdditiveApplied
 				&& Ctx.Settings().Flag(TEXT("animation"), TEXT("rebuild_additive"), true)
 				&& (Seq->RefPoseType == ABPT_RefPose || bLostBase);
-			if (bRebuildOnRefPose && bLostBase) Seq->RefPoseType = ABPT_RefPose;
+			if (bRebuildOnRefPose && bLostBase)
+			{
+				Seq->RefPoseType = ABPT_RefPose;
+				Seq->RefPoseSeq = nullptr;
+			}
 			if (bAdditive && !bAdditiveApplied && !bRebuildOnRefPose)
 			{
 				Ctx.Warn(TEXT("additive keys could not be rebuilt on their base pose; imported as stored"));

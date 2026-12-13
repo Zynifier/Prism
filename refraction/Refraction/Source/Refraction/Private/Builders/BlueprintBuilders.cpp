@@ -352,9 +352,10 @@ namespace
 
 			// Anim graph: nodes bind to the variables the first compile created.
 			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
+			TMap<FString, UAnimGraphNode_Base*> AnimNodes;
 			if (UAnimBlueprint* Anim = Cast<UAnimBlueprint>(BP); Anim && Settings.GetBool(TEXT("import_anim_graphs"), true))
 			{
-				RefractionAnim::Rebuild(Ctx, Anim);
+				AnimNodes = RefractionAnim::Rebuild(Ctx, Anim);
 				FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
 				if (BP->Status == BS_Error) Ctx.Warn(TEXT("anim graph: the rebuilt blueprint does not compile; open it to see which nodes"));
 			}
@@ -363,7 +364,7 @@ namespace
 			// its own functions and components to call.
 			if (Settings.GetBool(TEXT("import_logic"), true) && Settings.GetBool(TEXT("import_functions"), true))
 			{
-				TArray<UEdGraphNode*> Created = RefractionGraphs::Rebuild(Ctx, BP);
+				TArray<UEdGraphNode*> Created = RefractionGraphs::Rebuild(Ctx, BP, AnimNodes);
 				if (Created.Num() > 0) RefractionGraphs::CompileAndPrune(Ctx, BP, Created);
 			}
 

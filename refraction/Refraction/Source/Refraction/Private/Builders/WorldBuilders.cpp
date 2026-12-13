@@ -151,13 +151,16 @@ namespace
 			if (!Actor || Infos.Num() == 0) return;
 
 			int32 Planted = 0;
+			int32 Stored = 0;
 			for (int32 I = 0; I < Infos.Num(); ++I)
 			{
 				const int32 Index = ExportIndexOf(ComponentOf(Infos[I]));
 				if (!Ctx.Package.Slots.IsValidIndex(Index)) continue;
 				const FRJ Component = Ctx.Package.Slots[Index].Json;
 				const TArray<FTransform> Transforms = InstanceTransforms(Component);
+				// A foliage type can stay in the level with every instance erased.
 				if (Transforms.Num() == 0) continue;
+				Stored += Transforms.Num();
 
 				FFoliageInfo* Info = nullptr;
 				UFoliageType* Type = LoadType(Ctx, Infos.KeyAt(I));
@@ -188,7 +191,7 @@ namespace
 				}
 				Info->Refresh(false, true);
 			}
-			if (Planted == 0) Ctx.Warn(FString::Printf(TEXT("%s: no foliage could be planted"), *Actor->GetName()));
+			if (Stored > 0 && Planted == 0) Ctx.Warn(FString::Printf(TEXT("%s: none of its %d foliage instance(s) could be planted"), *Actor->GetName(), Stored));
 		}
 
 	private:
