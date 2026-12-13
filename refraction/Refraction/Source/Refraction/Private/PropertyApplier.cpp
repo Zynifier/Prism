@@ -408,9 +408,14 @@ namespace Refraction
 	{
 		static const TMap<FString, FString> Renames = {
 			{ TEXT("FontData.LocalFontFaceAsset"), TEXT("FontFaceAsset") },
+			// UE4's CommonUI list views named the entry widget class themselves.
+			{ TEXT("ListView.ListItemClass"), TEXT("EntryWidgetClass") },
 		};
-		const FString* Found = Renames.Find(Struct->GetName() + TEXT(".") + Key);
-		return Found ? *Found : Key;
+		for (const UStruct* S = Struct; S; S = S->GetSuperStruct())
+		{
+			if (const FString* Found = Renames.Find(S->GetName() + TEXT(".") + Key)) return *Found;
+		}
+		return Key;
 	}
 
 	static void ApplyStruct(FApplyContext& Ctx, const UStruct* Struct, void* Container, FRJ Obj, bool bTopLevel)

@@ -5,6 +5,11 @@
 // imports started from Prism ("Export to UE"). Every setting lives in Prism.
 
 #include "Modules/ModuleManager.h"
+#include "Blueprint/UserWidget.h"
+#include "Components/Widget.h"
+#include "UObject/UObjectIterator.h"
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
 #include "ContentBrowserMenuContexts.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "HAL/Runnable.h"
@@ -373,12 +378,56 @@ namespace Refraction
 	}
 }
 
+namespace Refraction
+{
+	/** A module built from this project rather than shipped with the engine. */
+	bool IsProjectModule(FName Module)
+	{
+		FModuleStatus Status;
+		return FModuleManager::Get().QueryModule(Module, Status) && !Status.FilePath.IsEmpty()
+			&& FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(Status.FilePath), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
+	}
+
+	/**
+	 * Cooking strips metadata, so a game's native widget classes rebuilt from it have lost the
+	 * BindWidget marks on their widget properties. The widget compiler then declares a variable
+	 * of the same name for the Blueprint's widget, and fails ("Tried to create a property ...
+	 * but another object already exists"); named slots are always variables, so this cannot be
+	 * worked around in the Blueprint. The widget properties of the project's own widget classes
+	 * get BindWidgetOptional back: the widget of that name fills them, as it does at runtime.
+	 */
+	void RestoreBindWidgetMetadata(FName OnlyModule = NAME_None)
+	{
+#if WITH_METADATA
+		for (TObjectIterator<UClass> It; It; ++It)
+		{
+			UClass* Class = *It;
+			if (!Class->HasAnyClassFlags(CLASS_Native) || !Class->IsChildOf(UUserWidget::StaticClass())) continue;
+			const FName Module = FPackageName::GetShortFName(Class->GetOutermost()->GetFName());
+			if ((!OnlyModule.IsNone() && Module != OnlyModule) || !IsProjectModule(Module)) continue;
+			for (TFieldIterator<FObjectPropertyBase> P(Class, EFieldIteratorFlags::ExcludeSuper); P; ++P)
+			{
+				if (!P->PropertyClass || !P->PropertyClass->IsChildOf(UWidget::StaticClass())) continue;
+				if (P->HasMetaData(TEXT("BindWidget")) || P->HasMetaData(TEXT("BindWidgetOptional"))) continue;
+				P->SetMetaData(TEXT("BindWidgetOptional"), TEXT(""));
+			}
+		}
+#endif
+	}
+}
+
 class FRefractionModule : public IModuleInterface
 {
 public:
 	virtual void StartupModule() override
 	{
 		Refraction::RegisterStyle();
+		// Game modules can load after this plugin: their classes get the marks as they come.
+		Refraction::RestoreBindWidgetMetadata();
+		FModuleManager::Get().OnModulesChanged().AddLambda([](FName Module, EModuleChangeReason Reason)
+		{
+			if (Reason == EModuleChangeReason::ModuleLoaded) Refraction::RestoreBindWidgetMetadata(Module);
+		});
 		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FRefractionModule::RegisterMenus));
 		if (!IsRunningCommandlet()) Poller = MakeUnique<Refraction::FJobPoller>();
 

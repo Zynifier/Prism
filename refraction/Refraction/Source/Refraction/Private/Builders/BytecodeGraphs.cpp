@@ -17,6 +17,9 @@
 #include "Builders/BytecodeGraphs.h"
 #include "Builders/BuilderUtils.h"
 #include "AnimGraphNode_Base.h"
+#include "AnimationTransitionGraph.h"
+#include "K2Node_TransitionRuleGetter.h"
+#include "Animation/AnimInstance.h"
 #include "AnimGraphNode_BlendListByInt.h"
 #include "UObject/CoreRedirects.h"
 
@@ -145,6 +148,8 @@ namespace
 		FRJ Defaults; // properties of the cooked class defaults object, read on first use
 	};
 
+	UAnimGraphNode_Base* AnimTarget(FRJ E, const TMap<FString, UAnimGraphNode_Base*>& AnimNodes);
+
 	/** One graph being read back from one compiled function. */
 	class FBytecodeGraph
 	{
@@ -165,6 +170,9 @@ namespace
 		UK2Node_FunctionResult* Result = nullptr;
 		/** Anim nodes by cooked member name: assignments to their members feed their input pins. */
 		const TMap<FString, UAnimGraphNode_Base*>* AnimNodes = nullptr;
+		/** Cooked anim node members in class order: UE4 compiled code names asset players by
+		 * their position counted from the end of this list. */
+		const TArray<FString>* AnimOrder = nullptr;
 		int32 AnimInputs = 0;
 
 		/** Rebuilds execution from Offset onwards; returns the first node's execution input. */
@@ -310,6 +318,8 @@ namespace
 		void Link(UEdGraphPin* From, UEdGraphPin* To)
 		{
 			if (!From || !To) return;
+			// The schema allows it, but a wire between graphs never compiles.
+			if (From->GetOwningNode()->GetGraph() != To->GetOwningNode()->GetGraph()) { ++S.FailedLinks; return; }
 			if (S.K2->TryCreateConnection(From, To)) return;
 			// Conversions the compiled code did without a node.
 			if (UEdGraphPin* Converted = Convert(From, To)) if (S.K2->TryCreateConnection(Converted, To)) return;
@@ -713,7 +723,7 @@ namespace
 				// Virtual calls name the function; the object it is called on says where to look.
 				UClass* On = Target ? ClassOf(*Target) : S.Class;
 				if (!On) On = S.Class;
-				if (UFunction* Found = On ? On->FindFunctionByName(FName(*F.AsString())) : nullptr) return Found;
+				if (UFunction* Found = On ? On->FindFunctionByName(RefractionGraphs::FunctionNameOn(On, F.AsString())) : nullptr) return Found;
 				// The object's class is not known here (a game class this project lacks): any engine
 				// function of that name. A wrong guess fails to compile and is taken out again.
 				return Target && !Target->bSelf ? FindFirstObject<UFunction>(*F.AsString(), EFindFirstObjectOptions::NativeFirst) : nullptr;
@@ -738,7 +748,7 @@ namespace
 				if (!Owner && !Path.StartsWith(TEXT("/Script/"))) Owner = LoadObject<UClass>(nullptr, *ClassPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
 			}
 			if (!Owner) return nullptr;
-			if (UFunction* Found = Owner->FindFunctionByName(FName(*Name))) return Found;
+			if (UFunction* Found = Owner->FindFunctionByName(RefractionGraphs::FunctionNameOn(Owner, Name))) return Found;
 			// Renamed since (UE5 made float math double): the engine's redirects, then the plain rename.
 			const FCoreRedirectObjectName Old(FName(*Name), FName(*Owner->GetName()), FName(*Owner->GetOutermost()->GetName()));
 			const FCoreRedirectObjectName New = FCoreRedirects::GetRedirectedName(ECoreRedirectFlags::Type_Function, Old);
@@ -788,9 +798,74 @@ namespace
 			return true;
 		}
 
+		/** An integer constant expression's value, or INDEX_NONE for anything else. */
+		static int32 IntConstant(FRJ E)
+		{
+			const FString T = Token(E);
+			if (T == TEXT("EX_IntZero")) return 0;
+			if (T == TEXT("EX_IntOne")) return 1;
+			if (T == TEXT("EX_IntConst") || T == TEXT("EX_IntConstByte")) return int32(E.GetInt(TEXT("Value"), INDEX_NONE));
+			return INDEX_NONE;
+		}
+
+		/**
+		 * A transition rule's getter (time remaining, state elapsed time...): UE4 compiled each into
+		 * a call on the anim instance that names its asset player by index. As a plain call in a
+		 * UE5 transition graph it names a different node or none, and the rule does not compile;
+		 * the getter node, tied to the player the index named, is what the editor had.
+		 */
+		UK2Node* PlaceTransitionGetter(FRJ E)
+		{
+			// "Function'AnimInstance:GetInstanceAssetPlayerTime'": UE4 functions UE5 may not have.
+			const FRJ Named = E.Get(TEXT("Function"));
+			FString Path = Named.IsString() ? Named.AsString() : Named.GetString(TEXT("ObjectName"));
+			if (!Cast<UAnimationTransitionGraph>(Graph)) return nullptr;
+			Path.RemoveFromEnd(TEXT("'"));
+			FString Owner, Function;
+			if (!Path.Split(TEXT(":"), &Owner, &Function, ESearchCase::CaseSensitive, ESearchDir::FromEnd) || !Owner.EndsWith(TEXT("AnimInstance"))) return nullptr;
+			const FName Name(*Function);
+			static const TMap<FName, ETransitionGetter::Type> AssetGetters = {
+				{ TEXT("GetInstanceAssetPlayerTime"), ETransitionGetter::AnimationAsset_GetCurrentTime },
+				{ TEXT("GetInstanceAssetPlayerLength"), ETransitionGetter::AnimationAsset_GetLength },
+				{ TEXT("GetInstanceAssetPlayerTimeFraction"), ETransitionGetter::AnimationAsset_GetCurrentTimeFraction },
+				{ TEXT("GetInstanceAssetPlayerTimeFromEnd"), ETransitionGetter::AnimationAsset_GetTimeFromEnd },
+				{ TEXT("GetInstanceAssetPlayerTimeFromEndFraction"), ETransitionGetter::AnimationAsset_GetTimeFromEndFraction },
+			};
+			// Older still: the asset and the player's time, read from the player node.
+			static const TMap<FName, ETransitionGetter::Type> TimeGetters = {
+				{ TEXT("GetAnimAssetPlayerLength"), ETransitionGetter::AnimationAsset_GetLength },
+				{ TEXT("GetAnimAssetPlayerTimeFraction"), ETransitionGetter::AnimationAsset_GetCurrentTimeFraction },
+				{ TEXT("GetAnimAssetPlayerTimeFromEnd"), ETransitionGetter::AnimationAsset_GetTimeFromEnd },
+				{ TEXT("GetAnimAssetPlayerTimeFromEndFraction"), ETransitionGetter::AnimationAsset_GetTimeFromEndFraction },
+			};
+			static const TMap<FName, ETransitionGetter::Type> StateGetters = {
+				{ TEXT("GetInstanceCurrentStateElapsedTime"), ETransitionGetter::CurrentState_ElapsedTime },
+				{ TEXT("GetInstanceTransitionCrossfadeDuration"), ETransitionGetter::CurrentTransitionDuration },
+			};
+			UAnimGraphNode_Base* Player = nullptr;
+			const ETransitionGetter::Type* Type = AssetGetters.Find(Name);
+			if (!Type && (Type = TimeGetters.Find(Name)) != nullptr)
+			{
+				Player = AnimNodes ? AnimTarget(E.Get(TEXT("Parameters")), *AnimNodes) : nullptr;
+				if (!Player) return nullptr;
+			}
+			else if (Type)
+			{
+				const int32 Index = IntConstant(E.Get(TEXT("Parameters"))[0]);
+				const int32 Member = AnimOrder && Index >= 0 ? AnimOrder->Num() - 1 - Index : INDEX_NONE;
+				UAnimGraphNode_Base* const* Found = AnimNodes && AnimOrder->IsValidIndex(Member) ? AnimNodes->Find((*AnimOrder)[Member]) : nullptr;
+				if (!Found || !*Found) return nullptr;
+				Player = *Found;
+			}
+			else if (!(Type = StateGetters.Find(Name))) return nullptr;
+			const ETransitionGetter::Type Getter = *Type;
+			return Make<UK2Node_TransitionRuleGetter>([&](UK2Node_TransitionRuleGetter* N) { N->GetterType = Getter; N->AssociatedAnimAssetPlayerNode = Player; });
+		}
+
 		UK2Node* PlaceCall(FRJ E, const FValue* Target)
 		{
 			if (PlaceAnimArraySet(E)) return nullptr;
+			if (UK2Node* Getter = PlaceTransitionGetter(E)) return Getter;
 			const FString T = Token(E);
 			UFunction* F = ResolveFunction(E, Target);
 			if (!F)
@@ -845,6 +920,7 @@ namespace
 		FValue CallValue(UK2Node* N)
 		{
 			if (!N) return FValue();
+			if (const UK2Node_TransitionRuleGetter* Getter = Cast<UK2Node_TransitionRuleGetter>(N)) return FValue::Of(Getter->GetOutputPin());
 			if (UEdGraphPin* R = N->FindPin(UEdGraphSchema_K2::PN_ReturnValue, EGPD_Output)) return FValue::Of(R);
 			return FValue();
 		}
@@ -1322,6 +1398,26 @@ namespace RefractionGraphs
 		return Name.EndsWith(TEXT("__UpdateFunc")) || Name.EndsWith(TEXT("__FinishedFunc")) || Name.Contains(TEXT("__EventFunc"));
 	}
 
+	FString GraphName(const UBlueprint* BP, const FString& Name)
+	{
+		const UFunction* P = BP && BP->ParentClass ? BP->ParentClass->FindFunctionByName(FName(*Name)) : nullptr;
+		if (!P || (P->HasAnyFunctionFlags(FUNC_BlueprintEvent) && !P->HasAnyFunctionFlags(FUNC_Static | FUNC_EditorOnly))) return Name;
+		return Name + TEXT("_BP");
+	}
+
+	FName FunctionNameOn(const UClass* Class, const FString& Name)
+	{
+		// The class or a blueprint parent of it may have the function renamed.
+		for (const UClass* C = Class; C; C = C->GetSuperClass())
+		{
+			const UBlueprint* BP = Cast<UBlueprint>(C->ClassGeneratedBy);
+			if (!BP) break;
+			const FString Renamed = GraphName(BP, Name);
+			if (Renamed != Name && C->FindFunctionByName(FName(*Renamed))) return FName(*Renamed);
+		}
+		return FName(*Name);
+	}
+
 	bool IsEventStub(FRJ FunctionJson)
 	{
 		return StubEntry(FunctionJson.Get(TEXT("ScriptBytecode"))) != INDEX_NONE;
@@ -1350,7 +1446,7 @@ namespace RefractionGraphs
 		for (int32 I : Functions)
 		{
 			const FExportSlot& Slot = Ctx.Package.Slots[I];
-			UEdGraph* Graph = Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*Slot.Name)));
+			UEdGraph* Graph = Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*GraphName(BP, Slot.Name))));
 			if (!Graph || !EntryOf(Graph) || StubEntry(Slot.Json.Get(TEXT("ScriptBytecode"))) != INDEX_NONE) continue;
 			TMap<FString, int32> Writes;
 			TMap<FString, FRJ> Props;
@@ -1380,9 +1476,9 @@ namespace RefractionGraphs
 		{
 			const FExportSlot& Slot = Ctx.Package.Slots[I];
 			const TSet<FString>* Locals = FunctionLocals.Find(Slot.Name);
-			UEdGraph* Graph = Locals ? Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*Slot.Name))) : nullptr;
+			UEdGraph* Graph = Locals ? Cast<UEdGraph>(StaticFindObjectFast(UEdGraph::StaticClass(), BP, FName(*GraphName(BP, Slot.Name)))) : nullptr;
 			if (!Graph) continue;
-			FBytecodeGraph G(S, Graph, Slot.Json.Get(TEXT("ScriptBytecode")), false, Slot.Name);
+			FBytecodeGraph G(S, Graph, Slot.Json.Get(TEXT("ScriptBytecode")), false, Graph->GetName());
 			G.Entry = EntryOf(Graph);
 			G.PromotedLocals = *Locals;
 			for (UEdGraphPin* Pin : G.Entry->Pins) if (Pin->Direction == EGPD_Output && Pin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec) G.Params.Add(Pin->PinName.ToString(), Pin);
@@ -1401,6 +1497,18 @@ namespace RefractionGraphs
 
 		// Anim node inputs computed by blueprint logic: one compiled function per node, read back
 		// into the graph holding that node and wired to its input pins.
+		// Anim node members in class order (as the anim graph rebuild counts them).
+		TArray<FString> AnimOrder;
+		for (const FRJ& P : PropertyList(Ctx, Ctx.Json()))
+		{
+			const FString Name = P.GetString(TEXT("Name"));
+			FString Struct = P.Get(TEXT("Struct")).GetString(TEXT("ObjectName"));
+			Struct.RemoveFromEnd(TEXT("'"));
+			int32 Cut;
+			if (Struct.FindLastChar('.', Cut) || Struct.FindLastChar('\'', Cut)) Struct.RightChopInline(Cut + 1);
+			const bool bNode = Struct.StartsWith(TEXT("AnimNode_")) || (Name.Contains(TEXT("AnimGraphNode_")) && Struct.Contains(TEXT("AnimNode_")));
+			if (P.GetString(TEXT("Type")) == TEXT("StructProperty") && bNode) AnimOrder.Add(Name);
+		}
 		if (AnimNodes.Num() > 0)
 		{
 			int32 Total = 0, Wired = 0;
@@ -1442,12 +1550,43 @@ namespace RefractionGraphs
 				int32 Last;
 				if (Handler.FindLastChar('_', Last) && Last + 1 < Handler.Len() && Handler.Mid(Last + 1).IsNumeric() && Handler.Len() - Last <= 4)
 					Handler.LeftInline(Last);
+				// The node the code writes into names it best. UE4 numbers handlers of nodes that share
+				// a name (every transition result of a copied rule) apart from the nodes themselves,
+				// so a handler's name can end like another node's member.
+				if (bInUbergraph)
+				{
+					// Follow the handler's own flow: entries are often a jump to where its code is.
+					TMap<int32, int32> ByOffset;
+					for (int32 St = 0; St < Code.Num(); ++St) ByOffset.Add(int32(Code[St].GetInt(TEXT("StatementIndex"), -1)), St);
+					const int32* At = ByOffset.Find(Start);
+					for (int32 St = At ? *At : Code.Num(), Steps = 0; St < Code.Num() && !Target && Steps < 256; ++Steps)
+					{
+						const FRJ Statement = Code[St];
+						const FString Tok = Token(Statement);
+						if (Tok == TEXT("EX_Return") || Tok == TEXT("EX_PopExecutionFlow") || Tok == TEXT("EX_EndOfScript") || Tok == TEXT("EX_ComputedJump")) break;
+						if (Tok == TEXT("EX_Jump"))
+						{
+							const int32* To = ByOffset.Find(int32(Statement.GetInt(TEXT("CodeOffset"), -1)));
+							if (!To) break;
+							St = *To;
+							continue;
+						}
+						// Written, not read: the code reads other nodes (a player's time) on the way.
+						if (Tok.StartsWith(TEXT("EX_Let"))) Target = AnimTarget(Statement.Get(TEXT("Variable")), AnimNodes);
+						++St;
+					}
+				}
+				else
+				{
+					for (int32 St = 0; St < Code.Num() && !Target; ++St)
+						if (Token(Code[St]).StartsWith(TEXT("EX_Let"))) Target = AnimTarget(Code[St].Get(TEXT("Variable")), AnimNodes);
+				}
 				for (const TPair<FString, UAnimGraphNode_Base*>& N : AnimNodes)
-					if (N.Key.Len() > Longest && (Slot.Name.EndsWith(TEXT("_") + N.Key) || Handler.EndsWith(TEXT("_") + N.Key))) { Target = N.Value; Longest = N.Key.Len(); }
-				if (!Target) Target = AnimTarget(Slot.Json.Get(TEXT("ScriptBytecode")), AnimNodes);
+					if (!Target && N.Key.Len() > Longest && (Slot.Name.EndsWith(TEXT("_") + N.Key) || Handler.EndsWith(TEXT("_") + N.Key))) { Target = N.Value; Longest = N.Key.Len(); }
 				if (!Target || !Target->GetGraph()) { Unwired.FindOrAdd(NodeType(Slot.Name) + TEXT(" (not placed)"))++; continue; }
 				FBytecodeGraph G(S, Target->GetGraph(), Code, bInUbergraph, Slot.Name);
 				G.AnimNodes = &AnimNodes;
+				G.AnimOrder = &AnimOrder;
 				G.Walk(Start, {}, 0);
 				if (G.AnimInputs > 0) ++Wired;
 				else Unwired.FindOrAdd(NodeType(Slot.Name))++;
@@ -1502,7 +1641,7 @@ namespace RefractionGraphs
 				// Anim node input handlers; the anim graph rebuild reports these.
 				if (Slot.Name.StartsWith(TEXT("EvaluateGraphExposedInputs_"))) continue;
 				if (RefractionGraphs::IsTimelineCallback(Slot.Name)) { S.Unsupported.FindOrAdd(TEXT("timeline"))++; continue; }
-				UK2Node_Event* Event = FindEvent(EventGraph, FName(*Slot.Name));
+				UK2Node_Event* Event = FindEvent(EventGraph, FName(*GraphName(BP, Slot.Name)));
 				if (!Event && Slot.Name.StartsWith(TEXT("BndEvt__"))) Event = MakeBoundEvent(S, EventGraph, Slot.Name);
 				if (!Event)
 				{
@@ -1623,8 +1762,17 @@ namespace RefractionGraphs
 		Compile();
 		int32 Removed = 0;
 		bool bOurs = BP->Status == BS_Error; // errors still trace back to rebuilt nodes
-		for (int32 Pass = 0; Pass < 25 && BP->Status == BS_Error; ++Pass)
+		for (int32 Pass = 0; Pass < 25 && (BP->Status == BS_Error || Removed > 0); ++Pass)
 		{
+			// Nodes that were wired to a removed one keep the pin types the wire gave them until
+			// they are rebuilt, which loading the Blueprint does: a cast left without an input
+			// compiles now and fails once reloaded. Rebuilt here, the compile sees what a load will.
+			if (BP->Status != BS_Error)
+			{
+				FBlueprintEditorUtils::RefreshAllNodes(BP);
+				Compile();
+				if (BP->Status != BS_Error) break;
+			}
 			TArray<UEdGraphNode*> Bad;
 			for (UEdGraphNode* N : Created) if (InGraph(N) && ((N->bHasCompilerMessage && N->ErrorType <= EMessageSeverity::Error) || Blamed.Contains(N) || MissingRequiredInput(N))) Bad.Add(N);
 			bOurs = Bad.Num() > 0;

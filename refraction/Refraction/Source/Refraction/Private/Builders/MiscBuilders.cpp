@@ -29,6 +29,20 @@ namespace
 		return FPaths::FileExists(Local) && FFileHelper::LoadFileToArray(Out, *Local);
 	}
 
+	/** The engine asserts on empty data, and on a face that has its data already (a reimport keeps it). */
+	bool InitFace(FBuildContext& Ctx, UFontFace* Face, const FString& Source, const uint8* Data, int32 Size)
+	{
+		if (Face->GetFontFaceData()->HasData()) return true;
+		if (!Data || Size <= 0)
+		{
+			Ctx.Warn(TEXT("font data is empty"));
+			return false;
+		}
+		Face->InitializeFromBulkData(Source, Face->Hinting, Data, Size);
+		Face->CacheSubFaces();
+		return true;
+	}
+
 	/** Font faces: the font file is stored next to the package (.ufont) or inline. */
 	class FFontFaceBuilder : public FRefractionBuilder
 	{
@@ -59,9 +73,7 @@ namespace
 					TArray<uint8> EngineFont;
 					if (LoadEngineFont(Face->SourceFilename, EngineFont))
 					{
-						Face->InitializeFromBulkData(FPaths::GetCleanFilename(Face->SourceFilename), Face->Hinting, EngineFont.GetData(), EngineFont.Num());
-						Face->CacheSubFaces();
-						Ctx.Warn(FString::Printf(TEXT("font cooked without its data; this engine's %s was used"), *FPaths::GetCleanFilename(Face->SourceFilename)));
+						if (InitFace(Ctx, Face, FPaths::GetCleanFilename(Face->SourceFilename), EngineFont.GetData(), EngineFont.Num())) Ctx.Warn(FString::Printf(TEXT("font cooked without its data; this engine's %s was used"), *FPaths::GetCleanFilename(Face->SourceFilename)));
 						return true;
 					}
 					Ctx.Warn(FString::Printf(TEXT("font data not found: %s; %s"), *Error, *InlineError));
@@ -70,8 +82,7 @@ namespace
 			}
 			const TArrayView<const uint8> Data = Frame.Range(Frame.Head().Get(TEXT("data")));
 			const FString Source = Face->SourceFilename.IsEmpty() ? Face->GetName() + TEXT(".ttf") : FPaths::GetCleanFilename(Face->SourceFilename);
-			Face->InitializeFromBulkData(Source, Face->Hinting, Data.GetData(), Data.Num());
-			Face->CacheSubFaces();
+			InitFace(Ctx, Face, Source, Data.GetData(), Data.Num());
 			return true;
 		}
 	};

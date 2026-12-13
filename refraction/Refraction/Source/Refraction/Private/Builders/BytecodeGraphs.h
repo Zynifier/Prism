@@ -15,6 +15,13 @@ namespace RefractionGraphs
 	bool IsEventStub(FRJ FunctionJson);
 	/** Update, finished and event functions of a timeline; made by the timeline's node, not rebuilt. */
 	bool IsTimelineCallback(const FString& Name);
+	/**
+	 * The graph a blueprint function of this name gets. A parent function UE5 added under the same
+	 * name that cannot be overridden (not a blueprint event, static, editor-only) would clash, so
+	 * the blueprint's own function gets a suffix, and calls to it follow.
+	 */
+	FString GraphName(const UBlueprint* BP, const FString& FunctionName);
+	FName FunctionNameOn(const UClass* Class, const FString& FunctionName);
 
 	/**
 	 * Turns the compiled script of every function and of the event graph back into

@@ -24,6 +24,9 @@
 #include "K2Node_FunctionEntry.h"
 #include "K2Node_FunctionResult.h"
 #include "K2Node_CustomEvent.h"
+#include "Components/ListViewBase.h"
+#include "Blueprint/IUserListEntry.h"
+#include "Blueprint/IUserObjectListEntry.h"
 #include "K2Node_Event.h"
 #include "MovieSceneTrack.h"
 #include "MovieScene.h"
@@ -101,6 +104,120 @@ namespace
 	}
 
 	/**
+	 * A parent property of a widget's name is filled with the widget when it is made, BindWidget
+	 * or not. Cooking strips the BindWidget mark, and without it the compiler would declare the
+	 * variable a second time ("Tried to create a property ... but another object already exists").
+	 */
+	void UnbindParentWidgetVariables(UWidgetBlueprint* WBP)
+	{
+		if (!WBP || !WBP->WidgetTree || !WBP->ParentClass) return;
+		WBP->WidgetTree->ForEachWidget([WBP](UWidget* Widget)
+		{
+			if (Widget->bIsVariable && WBP->ParentClass->FindPropertyByName(Widget->GetFName())) Widget->bIsVariable = false;
+		});
+	}
+
+	/**
+	 * UE5 list views require their entry widget class to implement the list entry interface; UE4's
+	 * CommonUI lists did not. The entry Blueprint gets the object entry interface (it adds nothing
+	 * the entry must implement) and is saved with this import.
+	 */
+	void ImplementListEntries(FBuildContext& Ctx, UWidgetBlueprint* WBP)
+	{
+		if (!WBP || !WBP->WidgetTree) return;
+		WBP->WidgetTree->ForEachWidget([&Ctx](UWidget* Widget)
+		{
+			UListViewBase* List = Cast<UListViewBase>(Widget);
+			if (!List) return;
+			// A game list view that kept UE4's own entry class property (ListItemClass) leaves the
+			// engine's empty, which UE5 lists require.
+			if (!List->GetEntryWidgetClass())
+			{
+				const FClassProperty* Own = FindFProperty<FClassProperty>(List->GetClass(), TEXT("ListItemClass"));
+				FClassProperty* Engine = FindFProperty<FClassProperty>(UListViewBase::StaticClass(), TEXT("EntryWidgetClass"));
+				UClass* Item = Own ? Cast<UClass>(Own->GetPropertyValue_InContainer(List)) : nullptr;
+				if (Engine && Item && Item->IsChildOf(UUserWidget::StaticClass())) Engine->SetPropertyValue_InContainer(List, Item);
+			}
+			UClass* Entry = List->GetEntryWidgetClass().Get();
+			if (!Entry || Entry->ImplementsInterface(UUserListEntry::StaticClass())) return;
+			UBlueprint* EntryBP = Cast<UBlueprint>(Entry->ClassGeneratedBy);
+			if (!EntryBP || !FBlueprintEditorUtils::ImplementNewInterface(EntryBP, UUserObjectListEntry::StaticClass()->GetClassPathName())) return;
+			FKismetEditorUtilities::CompileBlueprint(EntryBP, EBlueprintCompileOptions::SkipGarbageCollection);
+			EntryBP->MarkPackageDirty();
+			Ctx.Session.TouchedPackages.AddUnique(EntryBP->GetOutermost());
+			Ctx.Warn(FString::Printf(TEXT("%s is the entry widget of list %s, and now implements the list entry interface UE5 lists require"), *EntryBP->GetName(), *Widget->GetName()));
+		});
+	}
+
+	/**
+	 * Gameplay ability defaults UE4 accepted and the UE5 compiler refuses:
+	 * - instanced per execution and replicated ("Instancing Policy ... is not supported for
+	 *   Replication"): the ability object stops replicating; activation still goes through the
+	 *   ability system's own RPCs.
+	 * - replicated variables on an ability that does not replicate: in UE4 they never replicated
+	 *   either, so they lose the flag.
+	 * Read by reflection, so the ability classes stay optional. The cooked defaults' own policy
+	 * values go in first: the compile checks them, before the rest of the defaults are applied.
+	 */
+	FString FixAbilityReplication(FBuildContext& Ctx, UBlueprint* BP, UObject* CDO, bool bFromCooked)
+	{
+		if (!BP || !CDO) return FString();
+		FByteProperty* Inst = FindFProperty<FByteProperty>(CDO->GetClass(), TEXT("InstancingPolicy"));
+		FByteProperty* Rep = FindFProperty<FByteProperty>(CDO->GetClass(), TEXT("ReplicationPolicy"));
+		if (!Inst || !Rep || !Inst->Enum || !Rep->Enum) return FString();
+		uint8* InstValue = Inst->ContainerPtrToValuePtr<uint8>(CDO);
+		uint8* RepValue = Rep->ContainerPtrToValuePtr<uint8>(CDO);
+		if (bFromCooked)
+		{
+			for (const FExportSlot& S : Ctx.Package.Slots)
+			{
+				if (!S.bIsDefaultObject) continue;
+				const FRJ Props = S.Json.Get(TEXT("Properties"));
+				if (!Props) continue;
+				for (TPair<FByteProperty*, uint8*> P : { TPair<FByteProperty*, uint8*>(Inst, InstValue), TPair<FByteProperty*, uint8*>(Rep, RepValue) })
+				{
+					const FString Text = Props.GetString(*P.Key->GetName());
+					const int64 V = Text.IsEmpty() ? INDEX_NONE : P.Key->Enum->GetValueByNameString(Text);
+					if (V != INDEX_NONE) *P.Value = (uint8)V;
+				}
+			}
+		}
+		TArray<FString> Notes;
+		const int64 Off = Rep->Enum->GetValueByNameString(TEXT("ReplicateNo"));
+		if (Off == INDEX_NONE) return FString();
+		if (*RepValue != Off && Inst->Enum->GetNameStringByValue(*InstValue) == TEXT("InstancedPerExecution"))
+		{
+			*RepValue = (uint8)Off;
+			Notes.Add(TEXT("an ability instanced per execution cannot replicate in UE5; its Replication Policy is now Do Not Replicate"));
+		}
+		if (*RepValue == Off)
+		{
+			TArray<FString> Vars;
+			for (FBPVariableDescription& V : BP->NewVariables)
+			{
+				if (!(V.PropertyFlags & CPF_Net)) continue;
+				V.PropertyFlags &= ~(CPF_Net | CPF_RepNotify);
+				V.RepNotifyFunc = NAME_None;
+				V.ReplicationCondition = COND_None;
+				Vars.Add(V.VarName.ToString());
+			}
+			if (Vars.Num() > 0) Notes.Add(FString::Printf(TEXT("variable(s) %s no longer replicate: the ability does not replicate, so they did not in UE4 either"), *FString::Join(Vars, TEXT(", "))));
+		}
+		// Multicast events: an ability has no simulated proxies to reach, which UE5 refuses to compile.
+		TArray<FString> Events;
+		TArray<UK2Node_CustomEvent*> Custom;
+		FBlueprintEditorUtils::GetAllNodesOfClass(BP, Custom);
+		for (UK2Node_CustomEvent* E : Custom)
+		{
+			if (!(E->FunctionFlags & FUNC_NetMulticast)) continue;
+			E->FunctionFlags &= ~(FUNC_Net | FUNC_NetMulticast | FUNC_NetReliable);
+			Events.Add(E->CustomFunctionName.ToString());
+		}
+		if (Events.Num() > 0) Notes.Add(FString::Printf(TEXT("multicast event(s) %s now run where they are called: abilities do not reach simulated proxies"), *FString::Join(Events, TEXT(", "))));
+		return FString::Join(Notes, TEXT("; "));
+	}
+
+	/**
 	 * A reimport reuses the blueprint already in the project. The logic graphs are rebuilt from
 	 * the compiled code, so what an earlier import placed goes: event graph nodes, and function
 	 * bodies (entry and result nodes stay, keeping the signature). A function graph standing
@@ -126,8 +243,10 @@ namespace
 			if (!IsLogic(Graph)) continue;
 			// Overrides the editor will not place as events stay graphs whatever the cooked flags say.
 			const UFunction* Parent = BP->ParentClass ? BP->ParentClass->FindFunctionByName(Graph->GetFName()) : nullptr;
+			// An earlier import's graph under a name that clashes with a parent function goes too.
+			const bool bClashes = RefractionGraphs::GraphName(BP, Graph->GetName()) != Graph->GetName();
 			const bool bStaysGraph = Parent && !UEdGraphSchema_K2::FunctionCanBePlacedAsEvent(Parent);
-			if (bStaysGraph || !Events.Contains(Graph->GetFName())) { ClearNodes(Graph, true); continue; }
+			if (!bClashes && (bStaysGraph || !Events.Contains(Graph->GetFName()))) { ClearNodes(Graph, true); continue; }
 			FBlueprintEditorUtils::RemoveGraph(BP, Graph, EGraphRemoveFlags::None);
 			// Out of the way, so the graph made again can take its name.
 			if (Graph->GetOuter() == BP) Graph->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
@@ -141,17 +260,35 @@ namespace
 	}
 
 	/** Removes null elements from an object's object arrays, and from object arrays one struct-array deep. */
+	/** An object the save writes into Package: not another package's, not transient, nor inside something transient. */
+	bool IsSavedWith(const UObject* O, const UPackage* Package)
+	{
+		if (!IsValid(O) || O->GetOutermost() != Package) return false;
+		for (const UObject* Outer = O; Outer && Outer != Package; Outer = Outer->GetOuter())
+		{
+			if (Outer->HasAnyFlags(RF_Transient) || !IsValid(Outer)) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Tracks and sections of a sequence are its own subobjects. An entry that is empty, or that
+	 * points at an object the save leaves out (a nested widget's copy of an animation can point
+	 * into the cooked archetype), loads back as null, and the engine's movie scene loading
+	 * crashes on a null track before it gets to clearing them.
+	 */
 	int32 RemoveNullObjects(UObject* Object)
 	{
 		int32 Removed = 0;
-		auto Prune = [&Removed](FArrayProperty* Array, void* Container)
+		const UPackage* Package = Object->GetOutermost();
+		auto Prune = [&Removed, Package](FArrayProperty* Array, void* Container)
 		{
 			if (!CastField<FObjectPropertyBase>(Array->Inner)) return;
 			FScriptArrayHelper Helper(Array, Array->ContainerPtrToValuePtr<void>(Container));
 			FObjectPropertyBase* Inner = CastFieldChecked<FObjectPropertyBase>(Array->Inner);
 			for (int32 I = Helper.Num() - 1; I >= 0; --I)
 			{
-				if (!Inner->GetObjectPropertyValue(Helper.GetRawPtr(I))) { Helper.RemoveValues(I); ++Removed; }
+				if (!IsSavedWith(Inner->GetObjectPropertyValue(Helper.GetRawPtr(I)), Package)) { Helper.RemoveValues(I); ++Removed; }
 			}
 		};
 		for (TFieldIterator<FArrayProperty> It(Object->GetClass()); It; ++It)
@@ -268,7 +405,7 @@ namespace
 				{
 					const FExportSlot& S = Ctx.Package.Slots[Child];
 					if (S.Type != TEXT("Function") || S.Name == TEXT("UserConstructionScript")) continue;
-					if (S.Json.GetString(TEXT("FunctionFlags")).Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(S.Json)) Events.Add(FName(*S.Name));
+					if (S.Json.GetString(TEXT("FunctionFlags")).Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(S.Json)) Events.Add(FName(*RefractionGraphs::GraphName(BP, S.Name)));
 				}
 				ClearRebuiltGraphs(BP, Events);
 			}
@@ -339,6 +476,7 @@ namespace
 							if (!TreeSlot.Object || (TreeSlot.Object != WBP->WidgetTree && !TreeSlot.Object->IsIn(WBP->WidgetTree))) continue;
 							if (FRJ Props = TreeSlot.Json.Get(TEXT("Properties"))) Ctx.Session.ApplyProperties(TreeSlot.Object, Props, &Ctx.Package, TreeSlot.Builder);
 						}
+						UnbindParentWidgetVariables(WBP);
 					}
 					else if (S.Type == TEXT("WidgetAnimation"))
 					{
@@ -392,6 +530,14 @@ namespace
 			{
 				Ctx.Warn(FString::Printf(TEXT("%d animation track(s) or section(s) of classes UE5 does not have were left out"), Removed));
 			}
+			UnbindParentWidgetVariables(Cast<UWidgetBlueprint>(BP));
+			ImplementListEntries(Ctx, Cast<UWidgetBlueprint>(BP));
+			// An earlier import's defaults are checked by this compile too.
+			if (BP->GeneratedClass)
+			{
+				const FString Note = FixAbilityReplication(Ctx, BP, BP->GeneratedClass->GetDefaultObject(false), true);
+				if (!Note.IsEmpty()) Ctx.Warn(Note);
+			}
 			FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipGarbageCollection);
 
 			// Anim graph: nodes bind to the variables the first compile created.
@@ -440,6 +586,7 @@ namespace
 						RefractionApplyStruct(Ctx.Session, &Ctx.Package, CDO->GetClass(), CDO, Props, CDO, &Filter, true);
 					}
 				}
+				FixAbilityReplication(Ctx, BP, CDO, false); // the defaults just applied bring UE4's policies back
 				CDO->MarkPackageDirty();
 			}
 			// The registry reads the class's defaults object; a class whose compile left none
@@ -507,7 +654,7 @@ namespace
 
 		void AddFunction(FBuildContext& Ctx, UBlueprint* BP, const FRJ& F)
 		{
-			const FString Name = F.GetString(TEXT("Name"));
+			const FString Name = RefractionGraphs::GraphName(BP, F.GetString(TEXT("Name")));
 			const FString FlagsText = F.GetString(TEXT("FunctionFlags"));
 			if (Name.StartsWith(TEXT("ExecuteUbergraph")) || Name.EndsWith(TEXT("__DelegateSignature")) || FlagsText.Contains(TEXT("FUNC_UbergraphFunction"))) return;
 			if (Name.StartsWith(TEXT("OnRep_")) == false && Name.StartsWith(TEXT("BndEvt__"))) return; // component bound events live with their components
