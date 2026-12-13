@@ -7,6 +7,7 @@
 
 using System.Buffers.Binary;
 using CUE4Parse.FileProvider;
+using CUE4Parse.FileProvider.Objects;
 using CUE4Parse.MappingsProvider;
 using CUE4Parse.UE4.Assets;
 using CUE4Parse.UE4.Assets.Exports;
@@ -39,6 +40,54 @@ internal sealed class PrismProvider : DefaultFileProvider, IFileProvider
         : base(directory, option, versions, comparer) { }
 
     TypeMappings? IFileProvider.MappingsForGame => _override ?? MappingsContainer?.MappingsForGame;
+
+    /// Packages this thread is constructing. Reading a package's export map resolves the classes
+    /// of its exports, which loads the packages they come from; two Blueprints whose exports are
+    /// instances of each other's classes (a widget and the widgets it lists) loaded each other
+    /// forever. A package already being loaded is refused instead: the import keeps the name the
+    /// importing package gives it, as any import of a package that cannot be loaded does.
+    [ThreadStatic] private static HashSet<string>? _loading;
+
+    /// Packages loaded during the current request, by path (null for one that failed to load).
+    /// Nothing else keeps a loaded package, so without this every package a Blueprint imports
+    /// was read again for each export that named one of its classes, and again for each of those
+    /// packages' own imports: a widget whose list entries came from a large widget family took
+    /// longer than any request may. Read with the game's own mappings only.
+    [ThreadStatic] private static Dictionary<string, IPackage?>? _requestCache;
+
+    /// Keeps the packages loaded until the returned scope ends; the bridge opens one per request.
+    public static IDisposable CacheRequestPackages()
+    {
+        var previous = _requestCache;
+        _requestCache = new Dictionary<string, IPackage?>(StringComparer.OrdinalIgnoreCase);
+        return new Scope(() => _requestCache = previous);
+    }
+
+    public override IPackage LoadPackage(GameFile file)
+    {
+        var cache = _override is null ? _requestCache : null;
+        if (cache is not null && cache.TryGetValue(file.Path, out var known))
+            return known ?? throw new InvalidOperationException($"{file.Path} could not be loaded.");
+
+        var loading = _loading ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!loading.Add(file.Path))
+            throw new InvalidOperationException($"{file.Path} is already being loaded (its imports lead back to it).");
+        try
+        {
+            var package = base.LoadPackage(file);
+            if (cache is not null) cache[file.Path] = package;
+            return package;
+        }
+        catch when (cache is not null)
+        {
+            cache[file.Path] = null;
+            throw;
+        }
+        finally
+        {
+            loading.Remove(file.Path);
+        }
+    }
 
     public static IDisposable UseMappings(TypeMappings? mappings)
     {

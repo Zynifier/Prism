@@ -64,6 +64,7 @@ public static unsafe partial class Bridge
             var req = JObject.Parse(Utf8In(requestPtr));
             var op = (string?)req["op"] ?? throw new ArgumentException("op is required.");
             UseMeshLayout(_ue53Layout);
+            using var packages = PrismProvider.CacheRequestPackages();
             var frame = op switch
             {
                 "package" => PackageJson(req),
