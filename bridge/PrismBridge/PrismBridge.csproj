@@ -1,3 +1,4 @@
+
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -16,13 +17,16 @@
     <AssemblyName>prism_bridge</AssemblyName>
     <RootNamespace>PrismBridge</RootNamespace>
   </PropertyGroup>
+
   <ItemGroup>
     <TrimmerRootAssembly Include="CUE4Parse" />
-    <!-- CUE4Parse builds enum arrays at run time (Enum.GetValues); NativeAOT needs them listed. Regenerate when updating CUE4Parse. -->
+    <!-- CUE4Parse builds enum arrays at run time (Enum.GetValues);
+         NativeAOT needs them listed. Regenerate when updating CUE4Parse. -->
     <RdXmlFile Include="rd.xml" />
     <TrimmerRootAssembly Include="Newtonsoft.Json" />
     <TrimmerRootAssembly Include="CUE4Parse-Conversion" />
   </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="CUE4Parse" Version="1.2.2.202612" />
     <PackageReference Include="CUE4Parse-Conversion" Version="1.2.2.202612" />
@@ -30,27 +34,65 @@
 
   <!--
     CUE4Parse creates some delegates against overriding generic virtual methods
-    (FAssetArchive::Read<int>), which NativeAOT cannot look up at run time. IlFix
-    rewrites them to the slot-defining method before compilation; behavior is unchanged.
+    (FAssetArchive::Read<int>), which NativeAOT cannot look up at run time.
+    IlFix rewrites them to the slot-defining method before compilation;
+    behavior is unchanged.
+
+    IlFix is a build-time utility and must not inherit the target runtime
+    identifier or NativeAOT publishing properties.
   -->
   <PropertyGroup>
-    <IlFixProject>$(MSBuildThisFileDirectory)..\IlFix\IlFix.csproj</IlFixProject>
+    <IlFixProject>$(MSBuildThisFileDirectory)../IlFix/IlFix.csproj</IlFixProject>
+    <IlFixDll>$(MSBuildThisFileDirectory)../IlFix/bin/Release/net10.0/IlFix.dll</IlFixDll>
+    <IlFixRemoveProperties>RuntimeIdentifier;RuntimeIdentifiers;SelfContained;PublishAot;NativeLib;PublishTrimmed;TrimMode;_IsPublishing</IlFixRemoveProperties>
   </PropertyGroup>
+
   <Target Name="PrismPatchCUE4Parse" AfterTargets="_ComputeIlcCompileInputs">
     <ItemGroup>
-      <_PrismCue4Parse Include="@(IlcReference)" Condition="'%(Filename)%(Extension)' == 'CUE4Parse.dll'" />
+      <_PrismCue4Parse Include="@(IlcReference)"
+        Condition="'%(Filename)%(Extension)' == 'CUE4Parse.dll'" />
     </ItemGroup>
+
     <PropertyGroup>
       <_PrismCue4ParseIn>@(_PrismCue4Parse->'%(FullPath)')</_PrismCue4ParseIn>
-      <!-- Keyed by the input and the patcher, so a CUE4Parse or IlFix update re-patches. -->
-      <_PrismIlFixKey>$([System.IO.File]::GetLastWriteTime('$(_PrismCue4ParseIn)').Ticks)-$([System.IO.File]::GetLastWriteTime('$(MSBuildThisFileDirectory)..\IlFix\Program.cs').Ticks)</_PrismIlFixKey>
-      <_PrismCue4ParseOut>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(BaseIntermediateOutputPath)ilfix\$(_PrismIlFixKey)\CUE4Parse.dll'))</_PrismCue4ParseOut>
     </PropertyGroup>
-    <Error Condition="'$(_PrismCue4ParseIn)' == ''" Text="CUE4Parse.dll was not found among the NativeAOT references." />
-    <MakeDir Directories="$([System.IO.Path]::GetDirectoryName('$(_PrismCue4ParseOut)'))" />
-    <MSBuild Projects="$(IlFixProject)" Targets="Restore" Properties="Configuration=Release" RemoveProperties="RuntimeIdentifier;SelfContained;PublishAot;_IsPublishing" Condition="!Exists('$(_PrismCue4ParseOut)')" />
-    <MSBuild Projects="$(IlFixProject)" Targets="Build" Properties="Configuration=Release" RemoveProperties="RuntimeIdentifier;SelfContained;PublishAot;_IsPublishing" Condition="!Exists('$(_PrismCue4ParseOut)')" />
-    <Exec Command="dotnet &quot;$(MSBuildThisFileDirectory)..\IlFix\bin\Release\net10.0\IlFix.dll&quot; &quot;$(_PrismCue4ParseIn)&quot; &quot;$(_PrismCue4ParseOut)&quot;" Condition="!Exists('$(_PrismCue4ParseOut)')" />
+    <Error
+      Condition="'$(_PrismCue4ParseIn)' == ''"
+      Text="CUE4Parse.dll was not found among the NativeAOT references." />
+
+    <PropertyGroup>
+      <!-- Repatch whenever CUE4Parse or IlFix changes. -->
+      <_PrismIlFixKey>$([System.IO.File]::GetLastWriteTime('$(_PrismCue4ParseIn)').Ticks)-$([System.IO.File]::GetLastWriteTime('$(MSBuildThisFileDirectory)../IlFix/Program.cs').Ticks)</_PrismIlFixKey>
+      <_PrismCue4ParseOut>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/$(BaseIntermediateOutputPath)ilfix/$(_PrismIlFixKey)/CUE4Parse.dll'))</_PrismCue4ParseOut>
+    </PropertyGroup>
+
+    <MakeDir
+      Directories="$([System.IO.Path]::GetDirectoryName('$(_PrismCue4ParseOut)'))" />
+
+    <MSBuild
+      Projects="$(IlFixProject)"
+      Targets="Restore"
+      Properties="Configuration=Release"
+      RemoveProperties="$(IlFixRemoveProperties)"
+      Condition="!Exists('$(_PrismCue4ParseOut)')" />
+
+    <MSBuild
+      Projects="$(IlFixProject)"
+      Targets="Build"
+      Properties="Configuration=Release"
+      RemoveProperties="$(IlFixRemoveProperties)"
+      Condition="!Exists('$(_PrismCue4ParseOut)')" />
+
+    <Error
+      Condition="!Exists('$(_PrismCue4ParseOut)') And !Exists('$(IlFixDll)')"
+      Text="IlFix was not found at $(IlFixDll)." />
+
+    <Exec
+      Command="dotnet &quot;$(IlFixDll)&quot; &quot;$(_PrismCue4ParseIn)&quot; &quot;$(_PrismCue4ParseOut)&quot;"
+      Condition="!Exists('$(_PrismCue4ParseOut)')"
+      StandardOutputImportance="High"
+      StandardErrorImportance="High" />
+
     <ItemGroup>
       <IlcReference Remove="@(_PrismCue4Parse)" />
       <IlcReference Include="$(_PrismCue4ParseOut)" />
