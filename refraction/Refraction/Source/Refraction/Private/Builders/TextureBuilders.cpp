@@ -24,6 +24,7 @@ namespace
 	/** Waits for any derived-data build still reading the old source, so it is never replaced under it. */
 	void QuiesceTexture(UTexture* Texture)
 	{
+		Texture->PreEditChange(nullptr);
 		Texture->BlockOnAnyAsyncBuild();
 		Texture->ReleaseResource();
 	}
@@ -48,6 +49,8 @@ namespace
 	class FTextureBuilder : public FRefractionBuilder
 	{
 	public:
+		virtual bool ApplyPropertiesFirst() const override { return false; }
+
 		virtual const TCHAR* PayloadOp() const override { return TEXT("texture"); }
 		virtual const TCHAR* PayloadOpForClass(const UClass* Class) const override
 		{
