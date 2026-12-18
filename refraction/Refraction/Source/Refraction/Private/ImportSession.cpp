@@ -804,6 +804,7 @@ void FImportSession::SaveAll()
 	for (UPackage* P : TouchedPackages)
 	{
 		if (!IsValid(P) || !P->IsDirty()) continue;
+		UE_LOG(LogRefraction, Log, TEXT("Saving %s"), *P->GetName());
 		UWorld* World = UWorld::FindWorldInPackage(P);
 		UObject* Asset = World ? World : P->FindAssetInPackage();
 		const FString File = FPackageName::LongPackageNameToFilename(P->GetName(), World ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension());
@@ -1042,6 +1043,7 @@ bool FImportSession::FinishRun(bool bBlock)
 	}
 	Futures.Reset();
 	CurrentPath.Reset();
+	UE_LOG(LogRefraction, Log, TEXT("Finishing import: references, meshes, save"));
 
 	// Packages that referenced something imported after them get their properties again.
 	bRetrying = true; // references still missing now are reported, not queued again

@@ -142,7 +142,7 @@ struct FAutoRegisterBuilder
 };
 
 #define REFRACTION_BUILDER(ClassName, Type) \
-	static FAutoRegisterBuilder PREPROCESSOR_JOIN(GRefractionBuilder_, __LINE__)(TEXT(ClassName), MakeShared<Type>())
+	static FAutoRegisterBuilder PREPROCESSOR_JOIN(GRefractionBuilder_, __COUNTER__)(TEXT(ClassName), MakeShared<Type>())
 
 struct FImportReport
 {

@@ -98,7 +98,7 @@ namespace
 		return Property;
 	}
 
-	struct FValue
+	struct FRigValue
 	{
 		FString Pin;
 		FRJ Json;
@@ -155,7 +155,7 @@ namespace
 		}
 
 	private:
-		using FRegisterState = TMap<FAddress, FValue>;
+		using FRegisterState = TMap<FAddress, FRigValue>;
 		FBuildContext& Ctx;
 		UControlRigBlueprint& Blueprint;
 		URigVMGraph* Model;
@@ -216,7 +216,7 @@ namespace
 			return Parent.IsEmpty() || Path == Parent || Path.StartsWith(Parent + TEXT("."));
 		}
 
-		void Write(FRegisterState& Memory, const FAddress& A, FValue Value)
+		void Write(FRegisterState& Memory, const FAddress& A, FRigValue Value)
 		{
 			if (A.Bank != 0 || A.Register < 0) return;
 			for (auto It = Memory.CreateIterator(); It; ++It)
@@ -225,14 +225,14 @@ namespace
 			Memory.Add(A, MoveTemp(Value));
 		}
 
-		FValue Read(const FRegisterState& Memory, FAddress A)
+		FRigValue Read(const FRegisterState& Memory, FAddress A)
 		{
 			const FString Path = A.Path;
 			for (;;)
 			{
-				if (const FValue* Value = Memory.Find(A))
+				if (const FRigValue* Value = Memory.Find(A))
 				{
-					FValue Slice = *Value;
+					FRigValue Slice = *Value;
 					const FString Suffix = A.Path == Path ? FString() : Path.Mid(A.Path.IsEmpty() ? 0 : A.Path.Len() + 1);
 					if (!Suffix.IsEmpty()) Slice.Path += Slice.Path.IsEmpty() ? Suffix : TEXT(".") + Suffix;
 					return Slice;
@@ -266,7 +266,7 @@ namespace
 			return true;
 		}
 
-		bool Apply(URigVMNode& Node, const FString& PinName, const FValue& Value)
+		bool Apply(URigVMNode& Node, const FString& PinName, const FRigValue& Value)
 		{
 			URigVMPin* Pin = Node.FindPin(PinName);
 			if (!Pin || !Value) return false;
@@ -311,7 +311,7 @@ namespace
 			if (!Out.IsEmpty()) Exec = Out;
 			const TArray<FRigVMFunctionArgument>& Declared = Unit.Function->GetArguments();
 			if (Args.Num() != Declared.Num()) ++Unsupported;
-			TArray<TPair<FAddress, FValue>> Outputs;
+			TArray<TPair<FAddress, FRigValue>> Outputs;
 			for (int32 I = 0; I < FMath::Min(Args.Num(), Declared.Num()); ++I)
 			{
 				const FString Name = Declared[I].Name;
@@ -321,7 +321,7 @@ namespace
 				const FAddress A = Address(Args[I]);
 				if (Pin->GetDirection() != ERigVMPinDirection::Output)
 				{
-					const FValue Value = Read(Memory, A);
+					const FRigValue Value = Read(Memory, A);
 					if (Value && !Apply(Node, Name, Value)) ++LostPins;
 					for (const auto& Pair : Memory)
 					{
@@ -332,7 +332,7 @@ namespace
 					}
 				}
 				if (Pin->GetDirection() == ERigVMPinDirection::Output || Pin->GetDirection() == ERigVMPinDirection::IO)
-					Outputs.Emplace(A, FValue{ Pin->GetPinPath(), {}, {}, {} });
+					Outputs.Emplace(A, FRigValue{ Pin->GetPinPath(), {}, {}, {} });
 			}
 			for (auto& Pair : Outputs) Write(Memory, Pair.Key, MoveTemp(Pair.Value));
 		}
@@ -354,7 +354,7 @@ namespace
 				else if (Op == int32(ERigVMOpCode::Copy))
 				{
 					const FAddress Target = Address(Instruction.Get(TEXT("Target")));
-					const FValue Value = Read(Memory, Address(Instruction.Get(TEXT("Source"))));
+					const FRigValue Value = Read(Memory, Address(Instruction.Get(TEXT("Source"))));
 					if (Target.Bank == 0) Write(Memory, Target, Value);
 					else ++Unsupported;
 				}
