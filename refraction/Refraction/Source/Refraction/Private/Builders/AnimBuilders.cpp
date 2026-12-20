@@ -111,9 +111,9 @@ namespace
 			const double SourceFps = Keys > 1 && HeadLength > 0.0 ? (Keys - 1) / HeadLength : H.GetDouble(TEXT("fps"), 30.0);
 			FFrameRate Rate = RateFor(SourceFps);
 			// Compression samples at the project rate and asserts on keys between its frames, so
-			// rates that do not divide into it (30.667 fps cooked sequences) are resampled to it.
+			// rates that are not a multiple of it (30.667 or 15 fps cooked sequences) are resampled to it.
 			const FFrameRate ProjectRate = UAnimationSettings::Get()->GetDefaultFrameRate();
-			const bool bResample = Keys > 1 && SourceFps > 0.0 && !Rate.IsMultipleOf(ProjectRate) && !Rate.IsFactorOf(ProjectRate);
+			const bool bResample = Keys > 1 && SourceFps > 0.0 && !Rate.IsMultipleOf(ProjectRate);
 			const double Length = Keys > 1 && SourceFps > 0.0 ? (Keys - 1) / SourceFps : 0.0;
 			if (bResample) Rate = ProjectRate;
 			const bool bAdditiveApplied = H.GetBool(TEXT("additiveApplied"));

@@ -34,6 +34,7 @@
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetTree.h"
 #include "Animation/WidgetAnimation.h"
+#include "Blueprint/UserWidget.h"
 #include "Animation/AnimBlueprint.h"
 #include "Animation/AnimBlueprintGeneratedClass.h"
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -84,6 +85,12 @@ namespace
 	}
 
 	/** Creates the export at `Index` (and its subtree) under `Outer`, registering each object with the session slot. */
+	void SkipSubtree(FBuildContext& Ctx, int32 Index)
+	{
+		Ctx.Package.Slots[Index].bSkip = true;
+		for (int32 Child : ChildrenOf(Ctx.Package, Index)) SkipSubtree(Ctx, Child);
+	}
+
 	void MapSubtree(FBuildContext& Ctx, int32 Index, UObject* Outer, UObject* Existing = nullptr)
 	{
 		FExportSlot& Slot = Ctx.Package.Slots[Index];
@@ -100,7 +107,21 @@ namespace
 		Slot.Class = Obj->GetClass();
 		Slot.bSkip = false;
 		Slot.bCreated = true;
-		for (int32 Child : ChildrenOf(Ctx.Package, Index)) MapSubtree(Ctx, Child, Obj);
+		for (int32 Child : ChildrenOf(Ctx.Package, Index))
+		{
+			// A widget placed in a tree carries copies of its class's animations. UE5 makes those
+			// when the widget initializes; saved copies come back with null tracks and crash loading.
+			if (Obj->IsA<UUserWidget>())
+			{
+				UClass* ChildClass = Ctx.Session.ResolveClass(Ctx.Package.Slots[Child].Json.GetString(TEXT("Class")), &Ctx.Package, Ctx.Package.Slots[Child].Json);
+				if (ChildClass && ChildClass->IsChildOf(UWidgetAnimation::StaticClass()))
+				{
+					SkipSubtree(Ctx, Child);
+					continue;
+				}
+			}
+			MapSubtree(Ctx, Child, Obj);
+		}
 	}
 
 	/**

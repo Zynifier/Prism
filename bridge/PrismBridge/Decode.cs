@@ -534,9 +534,15 @@ public static unsafe partial class Bridge
     /// bone indices (u16) and weights (f32) for all influences in order.
     private static Frame SkeletalMesh(JObject req)
     {
-        var mesh = LoadSkeletalMesh(req);
+        var mesh = LoadSkeletalMesh(req, out var heard);
         if (!MeshConverter.TryConvert(mesh, out var dto, Quality(req)) || dto is null)
-            throw new InvalidDataException($"{mesh.Name} has no readable geometry.");
+        {
+            var readError = string.Join(" | ", heard.Where(h => h.Name == mesh.Name || h.Name == "").Select(h => h.Error));
+            var flags = mesh.Owner is null ? "no package" : string.Join(", ",
+                new[] { EPackageFlags.PKG_Cooked, EPackageFlags.PKG_FilterEditorOnly, EPackageFlags.PKG_UnversionedProperties }
+                    .Where(mesh.Owner.HasFlags).Select(f => f.ToString()));
+            throw new InvalidDataException($"{mesh.Name} has no readable geometry ({mesh.LODModels?.Length ?? 0} LOD model(s); package {flags}{(string.IsNullOrEmpty(readError) ? "" : "; read failed: " + readError)}).");
+        }
 
         var frame = new Frame();
         frame.Header["name"] = mesh.Name;

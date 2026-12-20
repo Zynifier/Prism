@@ -48,13 +48,17 @@ public static unsafe partial class Bridge
 
     /// Loads a skeletal mesh with the session's section layout, then with the other one if its
     /// LOD models did not read; the one that worked becomes the session's.
-    private static USkeletalMesh LoadSkeletalMesh(JObject req)
+    private static USkeletalMesh LoadSkeletalMesh(JObject req) => LoadSkeletalMesh(req, out _);
+
+    private static USkeletalMesh LoadSkeletalMesh(JObject req, out List<(string Type, string Name, bool InProperties, string Error)> kept)
     {
         var mesh = LoadSkeletalMeshWith(req, _legacyCloth, out var heard);
+        kept = heard;
         if (SkeletalReadWhole(mesh, heard) || LegacyClothSwitch is null || Provider.Versions.Game >= EGame.GAME_UE4_20) return mesh;
         var retry = LoadSkeletalMeshWith(req, !_legacyCloth, out var retryHeard);
         if (!SkeletalReadWhole(retry, retryHeard)) return mesh;
         _legacyCloth = !_legacyCloth;
+        kept = retryHeard;
         return retry;
     }
 
@@ -64,6 +68,7 @@ public static unsafe partial class Bridge
     private static USkeletalMesh LoadSkeletalMeshWith(JObject req, bool legacy, out List<(string Type, string Name, bool InProperties, string Error)> heard)
     {
         FailureSink.EnsureInstalled();
+        PrismProvider.ForgetRequestPackages();
         heard = [];
         var previous = FailureSink.Current;
         FailureSink.Current = heard;
@@ -123,6 +128,7 @@ public static unsafe partial class Bridge
     private static UStaticMesh LoadStaticMeshWith(JObject req, bool ue53, out List<(string Type, string Name, bool InProperties, string Error)> heard)
     {
         FailureSink.EnsureInstalled();
+        PrismProvider.ForgetRequestPackages();
         heard = [];
         var previous = FailureSink.Current;
         FailureSink.Current = heard;

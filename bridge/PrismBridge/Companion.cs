@@ -63,6 +63,10 @@ internal sealed class PrismProvider : DefaultFileProvider, IFileProvider
         return new Scope(() => _requestCache = previous);
     }
 
+    /// Drops the packages kept so far. A mesh read again with another layout must be parsed
+    /// afresh, not handed back as the package that already failed to read.
+    public static void ForgetRequestPackages() => _requestCache?.Clear();
+
     public override IPackage LoadPackage(GameFile file)
     {
         var cache = _override is null ? _requestCache : null;
