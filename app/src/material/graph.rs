@@ -170,6 +170,7 @@ fn is_increasing(a: &[i32]) -> bool {
 pub fn build(set: &ExpressionSet, wiring: Wiring) -> Value {
     let mut b = GraphBuilder {
         set,
+        view_slot: view_slot(&wiring),
         w: wiring,
         nodes: Vec::new(),
         notes: Vec::new(),
@@ -190,6 +191,8 @@ pub fn build(set: &ExpressionSet, wiring: Wiring) -> Value {
 
 struct GraphBuilder<'a> {
     set: &'a ExpressionSet,
+    /// Constant buffer slot of the View buffer.
+    view_slot: i32,
     w: Wiring,
     nodes: Vec<Map<String, Value>>,
     notes: Vec<String>,
@@ -1034,9 +1037,12 @@ impl GraphBuilder<'_> {
                 }
                 ..=3 => return self.packed_uvs(slot, comps),
                 8 | 9 => {
-                    // PixelPosition (world position, clip w); 9 excludes WPO
-                    let props = (slot == 9).then(|| json!({ "WorldPositionShaderOffset": "WPT_ExcludeAllShaderOffsets" }));
-                    let world = self.shared_with(&format!("world{slot}"), |b| b.node("WorldPosition", props.clone(), 3, Outputs::Plain));
+                    // PixelPosition (position, clip w); 9 excludes WPO
+                    // Both are in translated world space; the shader itself takes PreViewTranslation off
+                    // (view_row 62) where the material wants the absolute position.
+                    let offset = if slot == 9 { "WPT_CameraRelativeNoOffsets" } else { "WPT_CameraRelative" };
+                    let props = Some(json!({ "WorldPositionShaderOffset": offset }));
+                    let world = self.shared_with(&format!("world{slot}"), |b| b.node("WorldPosition", props, 3, Outputs::Plain));
                     if comps.iter().all(|&c| c < 3) {
                         return self.select(world, comps);
                     }
@@ -1144,9 +1150,16 @@ impl GraphBuilder<'_> {
                 return self.shared_with(&format!("scalar{index}"), |b| b.uniform(e, 1));
             }
         }
-        if let Some(row) = cb0_row(&n.detail) {
-            if let Some(v) = self.view_row(row) {
-                return v;
+        if let Some((slot, row)) = cb_slot_row(&n.detail) {
+            if slot == self.view_slot {
+                if let Some(v) = self.view_row(row) {
+                    return v;
+                }
+            } else if self.w.landscape && (LANDSCAPE_TO_WORLD..LANDSCAPE_TO_WORLD + 3).contains(&row) {
+                // The normals this turns to world space already are (see landscape_heightmap).
+                let mut k = [0.0; 4];
+                k[(row - LANDSCAPE_TO_WORLD) as usize] = 1.0;
+                return self.constant(&k);
             }
         }
         self.notes.push(format!("engine constant {}: not recoverable, 0 used", n.detail));
@@ -1235,6 +1248,10 @@ impl GraphBuilder<'_> {
         let map = n.channel_map.unwrap_or([0, 1, 2, 3]);
         let mapped: Vec<i32> = channels.iter().map(|&c| map[c.clamp(0, 3) as usize]).collect();
         if !matches!(n.source, Some(Source { kind: SourceKind::Texture, .. })) {
+            if self.w.landscape {
+                let v = self.landscape_heightmap();
+                return self.select(v, &mapped);
+            }
             if let Some(scene) = self.scene_texture(id) {
                 return self.select(scene, &mapped);
             }
@@ -1242,6 +1259,13 @@ impl GraphBuilder<'_> {
         let key = format!("sample:{}", self.key(id, 0));
         let sample = self.shared_with(&key, |b| b.make_sample(id));
         self.rgba_select(sample, &mapped)
+    }
+
+    /// The engine texture a landscape's pixel shader reads is its heightmap, for the normal packed
+    /// in blue and alpha (n.xy * 0.5 + 0.5). The editor gives that normal, already in world space.
+    fn landscape_heightmap(&mut self) -> Val {
+        let normal = self.shared_with("normal", |b| b.node("VertexNormalWS", None, 3, Outputs::Plain));
+        self.shared_with("landscapeheight", |b| b.custom("return float4(0, 0, N.xy * 0.5 + 0.5);", 4, &[("N", normal)]))
     }
 
     /// An engine texture read at a screen position: scene depth when what it reads goes through
@@ -1277,7 +1301,7 @@ impl GraphBuilder<'_> {
                 for &u in self.users.get(f).into_iter().flatten() {
                     if self.n(u).args.iter().any(|a| {
                         let c = self.n(a.node);
-                        c.op == "cbrow" && c.detail.contains("cb0[57]")
+                        c.op == "cbrow" && c.source.is_none() && cb_slot_row(&c.detail) == Some((self.view_slot, 57))
                     }) {
                         return true;
                     }
@@ -1814,23 +1838,25 @@ impl GraphBuilder<'_> {
     }
 }
 
-fn cb0_row(detail: &str) -> Option<i32> {
-    // "(?:^|\s)cb0\[(\d+)\]"
-    let mut search = 0;
-    while let Some(i) = detail[search..].find("cb0[") {
-        let at = search + i;
-        let boundary = at == 0 || detail[..at].ends_with(char::is_whitespace);
-        let rest = &detail[at + 4..];
-        if boundary {
-            if let Some(end) = rest.find(']') {
-                if let Ok(row) = rest[..end].parse() {
-                    return Some(row);
-                }
-            }
-        }
-        search = at + 4;
+/// First row of LocalToWorldNoScaling in UE 4.16's LandscapeParameters buffer.
+const LANDSCAPE_TO_WORLD: i32 = 9;
+
+/// Slot and row of an engine constant's "cb<slot>[<row>]".
+fn cb_slot_row(detail: &str) -> Option<(i32, i32)> {
+    detail.split_whitespace().find_map(|word| {
+        let (slot, rest) = word.strip_prefix("cb")?.split_once('[')?;
+        Some((slot.parse().ok()?, rest.split_once(']')?.0.parse().ok()?))
+    })
+}
+
+/// The slot the View buffer is bound to: the first one, except in a landscape's shaders, where
+/// the small LandscapeParameters buffer can come before it.
+fn view_slot(w: &Wiring) -> i32 {
+    if !w.landscape {
+        return 0;
     }
-    None
+    let rows = w.nodes.iter().filter(|n| n.op == "cbrow" && n.source.is_none()).filter_map(|n| cb_slot_row(&n.detail));
+    rows.max_by_key(|&(_, row)| row).filter(|&(_, row)| row >= LANDSCAPE_TO_WORLD + 4).map_or(-1, |(slot, _)| slot)
 }
 
 fn fold(cls: &str, a: &[f32], b: &[f32]) -> Option<Vec<f32>> {
@@ -1903,6 +1929,17 @@ mod tests {
         assert_eq!(nodes.len(), 2, "{g}");
         assert!(nodes.iter().any(|n| n["class"] == "LandscapeLayerSample" && n["props"]["ParameterName"] == "Grass"), "{g}");
         assert!(nodes.iter().any(|n| n["class"] == "TextureCoordinate" && n["props"]["CoordinateIndex"] == "1"), "{g}");
+    }
+
+    #[test]
+    fn finds_the_view_buffer() {
+        use super::super::dxbc::{Node, Wiring};
+        let row = |d: &str| Node { op: "cbrow".into(), detail: d.into(), ..Default::default() };
+        let mut w = Wiring { nodes: vec![row("cb0[9]"), row("cb1[62]"), row("cb0[11]")], ..Default::default() };
+        assert_eq!(super::view_slot(&w), 0);
+        w.landscape = true;
+        assert_eq!(super::view_slot(&w), 1);
+        assert_eq!(super::cb_slot_row("Material cb2[5] (virtual-texture constants)"), Some((2, 5)));
     }
 
     #[test]
