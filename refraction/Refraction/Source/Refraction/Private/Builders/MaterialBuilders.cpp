@@ -716,11 +716,14 @@ namespace
 						TP->UpdateParameterGuid(true, true);
 					}
 				}
+				const bool bNormal = Tex && Tex.GetString(TEXT("sampler")) == TEXT("Normal");
 				if (Texture) T->Texture = Texture;
+				// A missing texture: the engine's stand-in of the kind the shader sampled.
 				else if (!T->Texture) T->Texture = LoadObject<UTexture>(nullptr, Tex && Tex.GetString(TEXT("kind")) == TEXT("Cube")
-					? TEXT("/Engine/EngineResources/DefaultTextureCube.DefaultTextureCube") : TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+					? TEXT("/Engine/EngineResources/DefaultTextureCube.DefaultTextureCube")
+					: bNormal ? TEXT("/Engine/EngineMaterials/DefaultNormal.DefaultNormal") : TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+				// The sampler follows the texture, as the editor sets it; a mismatch does not compile.
 				T->AutoSetSampleType();
-				if (Tex && Tex.GetString(TEXT("sampler")) == TEXT("Normal")) T->SamplerType = SAMPLERTYPE_Normal;
 			}
 			if (UMaterialExpressionCustom* C = Cast<UMaterialExpressionCustom>(X); C && N.Has(TEXT("custom")))
 			{
@@ -992,6 +995,9 @@ namespace
 					*Material->GetName(), Kept, FMath::Max(Kept, Listed), Wired));
 			}
 			FillLoneTexture(Ctx, Collection);
+			// Kept samples too: a texture whose settings differ from the cook's needs its sampler to match.
+			for (UMaterialExpression* X : Collection.Expressions)
+				if (UMaterialExpressionTextureBase* T = Cast<UMaterialExpressionTextureBase>(X); T && T->Texture) T->AutoSetSampleType();
 			PlaceResultNode(Material, Collection);
 			Material->UpdateCachedExpressionData();
 		}
