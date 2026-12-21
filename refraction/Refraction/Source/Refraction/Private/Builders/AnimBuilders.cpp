@@ -243,7 +243,10 @@ namespace
 			{
 				for (const FSlotAnimationTrack& Slot : Montage->SlotAnimTracks)
 				{
-					if (!Skeleton->ContainsSlotName(Slot.SlotName)) Skeleton->RegisterSlotNode(Slot.SlotName);
+					// The group list itself: a skeleton imported in this run has no name lookup built yet,
+					// and registering a slot again would move it to the default group.
+					const bool bKnown = Skeleton->GetSlotGroups().ContainsByPredicate([&](const FAnimSlotGroup& G) { return G.SlotNames.Contains(Slot.SlotName); });
+					if (!bKnown) Skeleton->RegisterSlotNode(Slot.SlotName);
 				}
 			}
 			FAnimBaseBuilder::Finish(Ctx);
