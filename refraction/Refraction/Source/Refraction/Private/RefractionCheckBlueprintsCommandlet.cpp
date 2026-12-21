@@ -39,6 +39,7 @@ int32 URefractionCheckBlueprintsCommandlet::Main(const FString& Params)
 	// A run stops after this many and says so; the next run carries on (memory stays bounded).
 	int32 Max = 300;
 	const bool bGraphs = FParse::Param(*Params, TEXT("graphs"));
+	const bool bVars = FParse::Param(*Params, TEXT("vars"));
 	FParse::Value(*Params, TEXT("max="), Max);
 
 	// What an earlier run checked; a Blueprint it started but never finished crashed it.
@@ -168,7 +169,14 @@ int32 URefractionCheckBlueprintsCommandlet::Main(const FString& Params)
 		}
 		FString List;
 		for (const FString& E : Errors) List += (List.IsEmpty() ? TEXT("\"") : TEXT(",\"")) + RJEscape(E) + TEXT("\"");
-		AppendLine(Report, FString::Printf(TEXT("{\"path\":\"%s\",\"status\":\"%s\",\"errors\":[%s]}"), *RJEscape(Path), *Status, *List));
+		// -vars: the Blueprint's own member variables, to audit what an import added.
+		FString Vars;
+		if (bVars && BP)
+		{
+			for (const FBPVariableDescription& V : BP->NewVariables) Vars += (Vars.IsEmpty() ? TEXT("\"") : TEXT(",\"")) + RJEscape(V.VarName.ToString()) + TEXT("\"");
+			Vars = TEXT(",\"vars\":[") + Vars + TEXT("]");
+		}
+		AppendLine(Report, FString::Printf(TEXT("{\"path\":\"%s\",\"status\":\"%s\",\"errors\":[%s]%s}"), *RJEscape(Path), *Status, *List, *Vars));
 		if (Status != TEXT("ok")) ++Failed;
 		if (++Checked >= Max)
 		{
