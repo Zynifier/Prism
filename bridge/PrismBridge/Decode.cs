@@ -864,7 +864,20 @@ public static unsafe partial class Bridge
     {
         var face = LoadExport<CUE4Parse.UE4.Assets.Exports.Engine.Font.UFontFace>(req);
         var data = face.FontFaceData?.Data;
-        if (data is not { Length: > 0 }) throw new InvalidDataException($"{face.Name} has no inline font data.");
+        // A face that streams its font (cooked with LoadingPolicy Stream, and every face before
+        // inline font data existed) keeps it in a .ufont file beside the package.
+        if (data is not { Length: > 0 })
+        {
+            var file = PackageFile(ReqPath(req));
+            var dir = file.Path[..(file.Path.LastIndexOf('/') + 1)];
+            foreach (var candidate in new[] { file.PathWithoutExtension + ".ufont", dir + face.Name + ".ufont" })
+                if (Provider.TryGetGameFile(candidate, out var ufont) && ufont.Read() is { Length: > 0 } bytes)
+                {
+                    data = bytes;
+                    break;
+                }
+        }
+        if (data is not { Length: > 0 }) throw new InvalidDataException($"{face.Name} has no font data (inline or .ufont).");
         var frame = new Frame();
         frame.Header["name"] = face.Name;
         frame.Header["data"] = new JArray(frame.Write(data), data.Length);
