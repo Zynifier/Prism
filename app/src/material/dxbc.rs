@@ -72,6 +72,16 @@ pub struct Wiring {
     pub uses_gbuffer: bool,
     /// Vertex factories the cooked map has shaders for: the meshes the material really rendered on.
     pub vertex_factories: Vec<String>,
+    /// For a vertex shader analysed as a stage: every output component, as (semantic,
+    /// component, node, node component).
+    pub stage_outputs: Vec<(String, i32, NodeId, i32)>,
+    /// What the base-pass vertex shader writes to each interpolant the pixel shader reads:
+    /// (semantic, component) to (node, node component) in this arena. Empty without one.
+    pub vertex_outputs: HashMap<(String, i32), (NodeId, i32)>,
+    /// The vertex factory of that vertex shader (its input layout).
+    pub vertex_factory: String,
+    /// The material's NumCustomizedUVs: interpolated UVs below it are customized UVs.
+    pub customized_uvs: i32,
 }
 
 impl Wiring {
@@ -124,13 +134,16 @@ pub fn analyze_legacy(map: &ShaderMap, uses_gbuffer: bool) -> Result<Wiring, Str
             last_error = format!("{}: compiled shader code is not inlined (stored in the shared shader library)", shader.type_name);
             continue;
         }
-        match analyze_shader(shader, &resource.code, &map.set, uses_gbuffer) {
+        match analyze_shader(shader, &resource.code, &map.set, uses_gbuffer, false) {
             Ok(mut wiring) => {
                 wiring.shader_type = shader.type_name.clone();
                 let mut vfs: Vec<String> = map.shaders.iter().map(|s| s.vertex_factory.clone()).filter(|v| !v.is_empty()).collect();
                 vfs.sort();
                 vfs.dedup();
                 wiring.vertex_factories = vfs;
+                if let Some(vs) = analyze_vertex(map, shader) {
+                    attach_vertex(&mut wiring, vs);
+                }
                 return Ok(wiring);
             }
             Err(e) => last_error = e,
@@ -139,11 +152,53 @@ pub fn analyze_legacy(map: &ShaderMap, uses_gbuffer: bool) -> Result<Wiring, Str
     Err(last_error)
 }
 
+/// The base-pass vertex shader that feeds a pixel shader's interpolants: the same light map
+/// policy, the local vertex factory first (its input layout is known), then GPU skin.
+fn analyze_vertex(map: &ShaderMap, pixel: &Shader) -> Option<Wiring> {
+    let policy = pixel.type_name.strip_prefix("TBasePassPS").unwrap_or("");
+    let mut candidates: Vec<&Shader> = map
+        .shaders
+        .iter()
+        .filter(|s| s.material_buffer.is_some() && s.frequency == 0 && s.type_name.starts_with("TBasePassVS"))
+        .filter(|s| s.vertex_factory == "FLocalVertexFactory" || s.vertex_factory.starts_with("TGPUSkinVertexFactory"))
+        .collect();
+    candidates.sort_by_key(|s| {
+        (
+            (s.vertex_factory != "FLocalVertexFactory") as u8,
+            (s.type_name.strip_prefix("TBasePassVS").unwrap_or("") != policy) as u8,
+            (!s.type_name.contains("FNoLightMapPolicy")) as u8,
+        )
+    });
+    for shader in candidates {
+        let Some(resource) = shader.resource.as_ref().filter(|r| !r.code.is_empty()) else { continue };
+        if let Ok(mut w) = analyze_shader(shader, &resource.code, &map.set, false, true) {
+            w.vertex_factory = shader.vertex_factory.clone();
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// Moves a vertex shader's nodes into the pixel shader's arena and records its outputs.
+fn attach_vertex(pixel: &mut Wiring, vertex: Wiring) {
+    let offset = pixel.nodes.len();
+    for mut node in vertex.nodes {
+        for arg in node.args.iter_mut() {
+            arg.node += offset;
+        }
+        pixel.nodes.push(node);
+    }
+    for (semantic, comp, node, node_comp) in vertex.stage_outputs {
+        pixel.vertex_outputs.insert((semantic, comp), (node + offset, node_comp));
+    }
+    pixel.vertex_factory = vertex.vertex_factory;
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
-fn analyze_shader(shader: &Shader, blob: &[u8], set: &ExpressionSet, uses_gbuffer: bool) -> Result<Wiring, String> {
+fn analyze_shader(shader: &Shader, blob: &[u8], set: &ExpressionSet, uses_gbuffer: bool, vertex: bool) -> Result<Wiring, String> {
     let type_name = &shader.type_name;
     // blob layout on PC D3D: [FD3D11ShaderResourceTable][DXBC container][optional data]
     let mut pos = 0;
@@ -161,8 +216,8 @@ fn analyze_shader(shader: &Shader, blob: &[u8], set: &ExpressionSet, uses_gbuffe
         return Err(format!("{type_name}: shader bytecode is not D3D SM5 DXBC (platform not supported)"));
     }
     let container = parse_container(blob, pos, true).map_err(|e| format!("{type_name}: {e}"))?;
-    if container.program[0] >> 16 != 0 {
-        return Err(format!("{type_name}: DXBC program is not a pixel shader"));
+    if container.program[0] >> 16 != vertex as u32 {
+        return Err(format!("{type_name}: DXBC program is not a {} shader", if vertex { "vertex" } else { "pixel" }));
     }
     let decoded = decode_program(&container.program);
 
@@ -183,7 +238,7 @@ fn analyze_shader(shader: &Shader, blob: &[u8], set: &ExpressionSet, uses_gbuffe
         texture_by_register: texture_register_map(set, material_slot, &srv_map, &texture_map),
     };
     let mut wiring = Wiring { uses_gbuffer, ..Default::default() };
-    build_pin_expressions(&decoded, &context, &container, uses_gbuffer, &mut wiring);
+    build_pin_expressions(&decoded, &context, &container, uses_gbuffer, vertex, &mut wiring);
     Ok(wiring)
 }
 
@@ -213,6 +268,8 @@ fn u32_at(blob: &[u8], at: usize) -> u32 {
 
 struct Container {
     output_reg_to_target: Vec<(i64, i32)>,
+    /// Every non-render-target output: register and semantic with its index ("TEXCOORD2").
+    outputs: Vec<(i64, String)>,
     program: Vec<u32>,
     input_semantics: HashMap<i64, String>,
 }
@@ -230,7 +287,7 @@ fn parse_container(blob: &[u8], start: usize, require_outputs: bool) -> Result<C
     if total_size > blob.len() - start || chunk_count > 64 {
         return Err("malformed DXBC container".into());
     }
-    let mut out = Container { output_reg_to_target: Vec::new(), program: Vec::new(), input_semantics: HashMap::new() };
+    let mut out = Container { output_reg_to_target: Vec::new(), outputs: Vec::new(), program: Vec::new(), input_semantics: HashMap::new() };
     let mut found_outputs = false;
     for i in 0..chunk_count {
         let chunk_start = start + u32_at(blob, start + 32 + i * 4) as usize;
@@ -256,6 +313,9 @@ fn parse_container(blob: &[u8], start: usize, require_outputs: bool) -> Result<C
                         continue;
                     }
                     let name = c_string(blob, data + u32_at(blob, element) as usize);
+                    if !name.to_ascii_uppercase().starts_with("SV_") {
+                        out.outputs.push((register as i64, format!("{name}{}", u32_at(blob, element + 4))));
+                    }
                     if name.eq_ignore_ascii_case("SV_Target") {
                         let target = u32_at(blob, element + 4) as i32;
                         match out.output_reg_to_target.iter_mut().find(|(r, _)| *r == register as i64) {
@@ -1059,7 +1119,7 @@ struct Frame {
     test_non_zero: bool,
 }
 
-fn build_pin_expressions(decoded: &Decoded, ctx: &Context, container: &Container, uses_gbuffer: bool, w: &mut Wiring) {
+fn build_pin_expressions(decoded: &Decoded, ctx: &Context, container: &Container, uses_gbuffer: bool, stage: bool, w: &mut Wiring) {
     let mut b = Builder {
         w,
         ctx,
@@ -1137,6 +1197,19 @@ fn build_pin_expressions(decoded: &Decoded, ctx: &Context, container: &Container
             continue;
         }
         b.apply(ins, &decoded.resource_dimensions);
+    }
+
+    // a vertex shader: every output component as it was last written
+    if stage {
+        for (register, semantic) in &container.outputs {
+            let Some(comps) = b.state.registers.get(&('o', *register)).copied() else { continue };
+            for (c, r) in comps.iter().enumerate() {
+                if let Some(r) = r {
+                    b.w.stage_outputs.push((semantic.clone(), c as i32, r.0, r.1));
+                }
+            }
+        }
+        return;
     }
 
     // pin roots over the GBuffer (or forward) render targets
