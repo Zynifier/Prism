@@ -18,8 +18,13 @@ mod usmap;
 mod editor_mappings;
 mod export;
 mod game;
+mod headless;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = headless::run(&args) {
+        std::process::exit(code);
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Prism")
         .with_inner_size([1240.0, 780.0])
