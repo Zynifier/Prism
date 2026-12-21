@@ -1089,7 +1089,6 @@ impl GraphBuilder<'_> {
     }
 
     /// A row of UE 4.16's View uniform buffer (cb0 of the base pass pixel shader), as four lanes.
-    /// Translated world space is taken as world space: PreViewTranslation is 0.
     fn view_row(&mut self, row: i32) -> Option<Val> {
         let matrix = match row {
             r if r < 4 => Some(format!("View.TranslatedWorldToClip[{r}]")),
@@ -1129,11 +1128,17 @@ impl GraphBuilder<'_> {
             54 => { let v = read(self, "ViewRight", 3); pad(self, v) }
             57 => read(self, "InvDeviceZToWorldZTransform", 4),
             58 => read(self, "ScreenPositionScaleBias", 4),
-            59..=61 => {
+            // 4.16: WorldCameraOrigin, TranslatedWorldCameraOrigin, WorldViewOrigin, PreViewTranslation.
+            // UE5 translates world space by PreViewTranslation, so the translated rows must match it.
+            59 | 61 => {
                 let c = self.shared_with("camera", |b| b.node("CameraPositionWS", None, 3, Outputs::Plain));
                 pad(self, c)
             }
-            62 => self.constant(&[0.0, 0.0, 0.0, 0.0]),
+            60 => { let v = read(self, "TranslatedWorldCameraOrigin", 3); pad(self, v) }
+            62 => {
+                let v = self.shared_with("view:PreViewTranslation", |b| b.custom("return DFHackToFloat(PrimaryView.PreViewTranslation);", 3, &[]));
+                pad(self, v)
+            }
             120 => read(self, "ViewRectMin", 4),
             121 => read(self, "ViewSizeAndInvSize", 4),
             122 => read(self, "BufferSizeAndInvSize", 4),
