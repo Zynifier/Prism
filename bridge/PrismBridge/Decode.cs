@@ -80,7 +80,6 @@ public static unsafe partial class Bridge
                 "file" => RawFile(req),
                 "vertex_colors" => VertexColors(req),
                 "font_face" => FontFace(req),
-                "material_graph" => MaterialGraph(req),
                 "material_source" => MaterialSource(req),
                 "scan" => Scan(req),
                 _ => throw new ArgumentException($"Unknown op: {op}"),
@@ -925,42 +924,6 @@ public static unsafe partial class Bridge
             try { frame.Header["switches"] = MaterialDecompiler.MaterialPermutations.Sources(Provider, material, b => frame.Write(b), log); }
             catch (Exception e) { log.Add("static switches: " + e.Message); }
         }
-        if (log.Count > 0) frame.Header["log"] = new JArray(log.Take(20).Select(l => (JToken)l));
-        return frame;
-    }
-
-    /// A material's expression graph rebuilt from the shader map cooked into it (UE4 packages
-    /// keep the compiled shaders inline but strip the expressions that computed them). `graph`
-    /// holds the expressions and pin links; `textures` the path names its texture indices name.
-    private static Frame MaterialGraph(JObject req)
-    {
-        var file = PackageFile(ReqPath(req));
-        var material = LoadExport<UObject>(req);
-        if (Provider.LoadPackage(file) is not CUE4Parse.UE4.Assets.Package package)
-            throw new InvalidDataException($"{file.Path} keeps no inline shader maps.");
-        var head = file.Read();
-        var tail = Provider.TryGetGameFile(file.PathWithoutExtension + ".uexp", out var uexp) ? uexp.Read() : [];
-        var bytes = new byte[head.Length + tail.Length];
-        head.CopyTo(bytes, 0);
-        tail.CopyTo(bytes, head.Length);
-        var names = package.NameMap.Select(n => n.Name).ToArray();
-        var log = new List<string>();
-        var frame = new Frame();
-        var graph = MaterialDecompiler.MaterialPermutations.Decompile(bytes, names, material.Name, log, out var failure, out var platform, out var description);
-        if (graph is not null)
-        {
-            // Static switch logic from the permutations the game's instances compiled.
-            if (req.Value<bool?>("switches") ?? true)
-            {
-                try { graph = MaterialDecompiler.MaterialPermutations.WithSwitches(Provider, material, graph, log); }
-                catch (Exception e) { log.Add("static switches: " + e.Message); }
-            }
-            frame.Header["graph"] = graph;
-            frame.Header["platform"] = platform;
-            frame.Header["description"] = description;
-        }
-        if (failure is not null) frame.Header["error"] = failure;
-        frame.Header["textures"] = new JArray(MaterialDecompiler.MaterialTextures.Referenced(material).Select(t => (JToken)t));
         if (log.Count > 0) frame.Header["log"] = new JArray(log.Take(20).Select(l => (JToken)l));
         return frame;
     }

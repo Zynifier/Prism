@@ -9,8 +9,9 @@
 //
 // Gather finds the instances of a root material through the asset registry's referencers,
 // works out each one's switch values (root defaults, then the overrides down its parent chain)
-// and decompiles one shader map per distinct set. PermutationMerger then folds the graphs into
-// one with StaticSwitchParameter nodes where they diverge.
+// and sends the packages that hold one shader map per distinct set to Prism, which decompiles
+// them and folds the graphs into one with StaticSwitchParameter nodes where they diverge
+// (app/src/material/merger.rs).
 
 using CUE4Parse.FileProvider;
 using CUE4Parse.UE4.AssetRegistry;
@@ -22,24 +23,10 @@ using Newtonsoft.Json.Linq;
 
 namespace PrismBridge.MaterialDecompiler;
 
-public sealed class MaterialPermutation
-{
-    public required Dictionary<string, bool> Switches { get; init; }
-    public required JObject Graph { get; init; }
-    /// <summary>The package the shader map came from (the root material or an instance).</summary>
-    public required string Source { get; init; }
-    /// <summary>Instances with these switch values.</summary>
-    public int Instances { get; set; }
-}
-
 public static class MaterialPermutations
 {
     /// <summary>At most this many distinct permutations are decompiled per material.</summary>
     public const int MaxPermutations = 256;
-
-    /// <summary>The permutations and defaults the last WithSwitches merged, for checking (single-threaded tools).</summary>
-    [ThreadStatic] public static List<MaterialPermutation>? LastPermutations;
-    [ThreadStatic] public static Dictionary<string, bool>? LastDefaults;
 
     private static readonly object RegistryLock = new();
     private static AbstractFileProvider? _registryOwner;
@@ -134,36 +121,6 @@ public static class MaterialPermutations
         return groups.Values.ToList();
     }
 
-    /// <summary>
-    /// The graph of a package's inline shader maps for a material named `friendlyName` (instances
-    /// carry their root's name): SM5 first, as it carries the full material.
-    /// </summary>
-    public static JObject? Decompile(byte[] bytes, string[] names, string friendlyName, List<string> log,
-        out string? failure, out int platform, out string description)
-    {
-        var maps = LegacyShaderMapReader.ReadAll(bytes, names, friendlyName, log);
-        failure = maps.Count == 0 ? "no shader map could be read" : null;
-        platform = -1;
-        description = "";
-        foreach (var map in maps.OrderBy(m => m.ShaderPlatform == 0 ? 0 : 1))
-        {
-            var desc = map.DebugDescription ?? "";
-            var translucent = desc.Contains("BLEND_Translucent") || desc.Contains("BLEND_Additive")
-                              || desc.Contains("BLEND_Modulate") || desc.Contains("BLEND_AlphaComposite");
-            var wiring = MaterialPixelShaderAnalyzer.AnalyzeLegacy(map, !translucent);
-            if (!wiring.Success)
-            {
-                failure = wiring.FailureReason;
-                continue;
-            }
-            failure = null;
-            platform = map.ShaderPlatform;
-            description = desc;
-            return MaterialGraphBuilder.Build(map, wiring);
-        }
-        return null;
-    }
-
     /// <summary>A package's .uasset and .uexp as one buffer, and its name map.</summary>
     public static (byte[] Bytes, string[] Names)? PackageBytes(AbstractFileProvider provider, string packagePath)
     {
@@ -176,51 +133,6 @@ public static class MaterialPermutations
         a.CopyTo(all, 0);
         b.CopyTo(all, a.Length);
         return (all, package.NameMap.Select(n => n.Name).ToArray());
-    }
-
-    /// <summary>
-    /// The material's graph with its static switches: its own decompiled graph merged with the
-    /// permutations its instances compiled. The material's own graph alone when it has no switches
-    /// or no instance changes one.
-    /// </summary>
-    public static JObject WithSwitches(AbstractFileProvider provider, UObject material, JObject own, List<string> log)
-    {
-        var defaults = Defaults(material);
-        if (defaults.Count == 0) return own;
-        var perms = new List<MaterialPermutation>
-        {
-            new() { Switches = new(defaults, StringComparer.OrdinalIgnoreCase), Graph = own, Source = material.GetPathName() },
-        };
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        var groups = Instances(provider, material, defaults, log);
-        var gathered = clock.ElapsedMilliseconds;
-        var differing = 0;
-        foreach (var (switches, instances) in groups)
-        {
-            if (instances.Count == 0 || switches.All(kv => defaults.TryGetValue(kv.Key, out var d) && d == kv.Value))
-            {
-                perms[0].Instances += instances.Count;
-                continue;
-            }
-            differing++;
-            if (perms.Count >= MaxPermutations) continue;
-            // Only instances that override a static parameter carry their own shader map.
-            foreach (var mi in instances.Where(i => i.GetOrDefault("bHasStaticPermutationResource", false)))
-            {
-                if (mi.Owner?.Name is not { } path || PackageBytes(provider, path) is not { } pkg) continue;
-                var graph = Decompile(pkg.Bytes, pkg.Names, material.Name, log, out _, out _, out _);
-                if (graph is null) continue;
-                perms.Add(new MaterialPermutation { Switches = switches, Graph = graph, Source = mi.GetPathName(), Instances = instances.Count });
-                break;
-            }
-        }
-        var decompiled = clock.ElapsedMilliseconds;
-        if (differing > perms.Count - 1) log.Add($"{differing} switch permutation(s) in use, {perms.Count - 1} decompiled");
-        var merged = PermutationMerger.Merge(perms, defaults);
-        LastPermutations = perms;
-        LastDefaults = defaults;
-        log.Add($"static switches: {groups.Sum(g => g.Instances.Count)} instance(s) in {groups.Count} group(s) found in {gathered} ms, {perms.Count - 1} decompiled in {decompiled - gathered} ms, merged in {clock.ElapsedMilliseconds - decompiled} ms");
-        return merged;
     }
 
     /// <summary>Candidate instance packages sent per switch set; the first that decompiles is used.</summary>

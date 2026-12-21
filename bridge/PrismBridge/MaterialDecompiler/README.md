@@ -1,24 +1,12 @@
-# Material decompiler
+# Material source data
 
-Rebuilds material expression graphs from the shaders cooked into UE4 packages.
+The material decompiler lives in Prism (`app/src/material/`). The bridge supplies only what needs
+CUE4Parse, through the `material_source` request:
 
-- `LegacyShaderMapReader.cs` reads the inline shader maps (UE 4.16 to 4.20 layouts) out of a
-  material package: uniform expression sets and the compressed DXBC of each shader.
-- `MaterialPixelShaderAnalyzer.cs` and `MaterialDxil.cs` decode the base pass pixel shader into a
-  per-pin dataflow graph. They are vendored from FModel
-  (https://github.com/FNExperiments/FModel, commit 7098e455) and are licensed under the GNU
-  General Public License v3; the bridge that compiles them is a derivative work under that license.
-- `LegacyTypes.cs` holds the shader map types the analyzer reads.
-- `MaterialGraphBuilder.cs` turns the dataflow graph into Unreal material expressions: it takes off
-  the engine's own code around the pins (GBuffer normal encoding, tangent-to-world, normal map
-  unpacking, emissive clamp, translucent fog) and maps instructions to expressions, with Custom
-  expressions for those that have none.
+- `MaterialPermutations.cs` reads the material's package bytes and name map, the static switch
+  defaults (from the switch nodes the cook kept, including those of called functions), and the
+  instances that compiled other switch values. Instances are found through the asset registry's
+  referencers. Each instance's switch values are its root's defaults, then the overrides down
+  its parent chain. Each distinct set of values sends the packages of up to two instances that
+  carry their own shader map.
 - `MaterialTextures.cs` rebuilds the material's referenced-texture list that texture indices name.
-- `MaterialGraphJson.cs` dumps the raw dataflow graph for inspection.
-- `MaterialPermutations.cs` and `PermutationMerger.cs` rebuild static switch logic. A material's
-  own shader map has every switch at its default; an instance that overrides a static parameter
-  is cooked with its own shader map (named after the root material) compiled with the other
-  branches. The instances are found through the asset registry's referencers, one shader map per
-  distinct set of switch values is decompiled, and the graphs are folded into one with
-  StaticSwitchParameter nodes where they differ. `PermutationMerger.Verify` checks the result:
-  with each permutation's switch values the merged graph computes exactly that permutation.
