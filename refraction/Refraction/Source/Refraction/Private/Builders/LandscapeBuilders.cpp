@@ -173,7 +173,8 @@ namespace
 					const int32 Byte = ByteOf[FMath::Clamp((int32)Alloc.GetInt(TEXT("WeightmapTextureChannel")), 0, 3)];
 					TArray<uint8>& W = Weights.FindOrAdd(Layer);
 					if (W.IsEmpty()) W.SetNumZeroed(VertsX * VertsY);
-					ForEachVertex(FMath::RoundToInt(Bias.GetDouble(TEXT("Z")) * Map->Width), FMath::RoundToInt(Bias.GetDouble(TEXT("W")) * Map->Height),
+					// The offset points at a texel's center (half a texel in), so it is floored, not rounded.
+					ForEachVertex(FMath::FloorToInt(Bias.GetDouble(TEXT("Z")) * Map->Width + 0.01), FMath::FloorToInt(Bias.GetDouble(TEXT("W")) * Map->Height + 0.01),
 						[&](int32 V, int32 TX, int32 TY) { W[V] = Map->At(TX, TY)[Byte]; });
 				}
 			}
