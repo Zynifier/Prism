@@ -673,6 +673,8 @@ namespace
 			const FRJ N = Nodes[I];
 			const FString ClassName = N.GetString(TEXT("class"));
 			UClass* Class = FindObject<UClass>(nullptr, *(TEXT("/Script/Engine.MaterialExpression") + ClassName));
+			// Expressions of other modules (the landscape layers' live in Landscape).
+			if (!Class) Class = FindFirstObject<UClass>(*(TEXT("MaterialExpression") + ClassName), EFindFirstObjectOptions::NativeFirst);
 			const FRJ Props = N.Get(TEXT("props"));
 			const FRJ Tex = N.Get(TEXT("texture"));
 			UTexture* Texture = nullptr;
