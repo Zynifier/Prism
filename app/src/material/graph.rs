@@ -390,7 +390,8 @@ impl GraphBuilder<'_> {
         if let Some(src) = n.source {
             s.push_str(&format!("{src:?}"));
         }
-        if matches!(n.op.as_str(), "input" | "opaque" | "sample") {
+        // An engine constant's row is only in its detail: without it, every such row is one node.
+        if matches!(n.op.as_str(), "input" | "opaque" | "sample" | "cbrow") {
             s.push_str(&n.detail);
         }
         if let Some(m) = n.channel_map {
@@ -1796,6 +1797,19 @@ fn fold1(cls: &str, a: &[f32]) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::fmt_f32;
+
+    #[test]
+    fn engine_constant_rows_stay_apart() {
+        use super::super::dxbc::{Arg, Node, Wiring};
+        let arg = |node| Arg { node, ..Default::default() };
+        let mut w = Wiring { shader_type: "Pixel".into(), ..Default::default() };
+        let r0 = w.nodes.len(); w.nodes.push(Node { op: "cbrow".into(), detail: "cb0[40]".into(), ..Default::default() });
+        let r1 = w.nodes.len(); w.nodes.push(Node { op: "cbrow".into(), detail: "cb0[41]".into(), ..Default::default() });
+        let add = w.nodes.len(); w.nodes.push(Node { op: "add".into(), args: vec![arg(r0), arg(r1)], ..Default::default() });
+        w.pins.push(("Base Color".into(), add));
+        let text = super::build(&super::super::legacy::ExpressionSet::default(), w).to_string();
+        assert!(text.contains("SVPositionToTranslatedWorld[0]") && text.contains("SVPositionToTranslatedWorld[1]"), "{text}");
+    }
 
     #[test]
     fn comparison_mask_and_value_is_a_product() {
