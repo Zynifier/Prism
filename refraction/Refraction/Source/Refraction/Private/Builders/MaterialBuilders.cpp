@@ -866,6 +866,20 @@ namespace
 		/** Files the graph into the editor-only data and marks the stand-ins; returns the reroutes that have only one output. */
 		void FileGraph(FBuildContext& Ctx, UObject* Owner, UObject* EditorOnly, FMaterialExpressionCollection& Collection)
 		{
+			// Re-importing over an earlier import reuses the asset: drop the graph it had, so the
+			// cooked data (or the shaders) give the whole graph again.
+			TSet<UObject*> FromThisImport;
+			for (const FExportSlot& S : Ctx.Package.Slots) if (S.Object) FromThisImport.Add(S.Object);
+			TArray<UObject*> Old;
+			for (UMaterialExpression* X : Collection.Expressions) if (X) Old.Add(X);
+			for (UMaterialExpressionComment* C : Collection.EditorComments) if (C) Old.Add(C);
+			for (UObject* O : Old)
+				if (!FromThisImport.Contains(O)) O->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_ForceNoResetLoaders);
+			Collection.Expressions.Empty();
+			Collection.EditorComments.Empty();
+			if (UMaterial* Material = Cast<UMaterial>(Owner))
+				for (int32 P = 0; P < MP_MAX; ++P)
+					if (FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P)) In->Expression = nullptr;
 			MoveToEditorOnly(Ctx, Owner, EditorOnly, Collection);
 			TSet<int32> Children;
 			StandIns.RemoveAndCopyValue(&Ctx.Package, Children);
