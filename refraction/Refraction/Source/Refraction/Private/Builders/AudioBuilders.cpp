@@ -223,6 +223,20 @@ namespace
 	class FSoundWaveBuilder : public FRefractionBuilder
 	{
 	public:
+		virtual void Finish(FBuildContext& Ctx) override
+		{
+			// USoundWave::Serialize turns the deprecated flag into VirtualizationMode, so a wave saved
+			// with it set writes a name its first save pass never saw and the save fails. Convert it here,
+			// after the cooked properties are applied.
+			USoundWave* Wave = Cast<USoundWave>(Ctx.Object());
+			FBoolProperty* Old = FindFProperty<FBoolProperty>(USoundWave::StaticClass(), TEXT("bVirtualizeWhenSilent"));
+			if (Wave && Old && Old->GetPropertyValue_InContainer(Wave))
+			{
+				Old->SetPropertyValue_InContainer(Wave, false);
+				Wave->VirtualizationMode = EVirtualizationMode::PlayWhenSilent;
+			}
+		}
+
 		virtual const TCHAR* PayloadOp() const override { return TEXT("audio"); }
 
 		virtual bool Build(FBuildContext& Ctx) override
