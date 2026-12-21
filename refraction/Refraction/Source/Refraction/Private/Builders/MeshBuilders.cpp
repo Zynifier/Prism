@@ -170,6 +170,47 @@ namespace
 		return LoadObject<UMaterialInterface>(nullptr, *Remapped, nullptr, LOAD_NoWarn | LOAD_Quiet);
 	}
 
+	/**
+	 * Fills a mesh's material slots from the cooked list. A re-imported mesh keeps its old slots, so
+	 * the cooked material wins over what a slot holds. A material that is not there yet (imported
+	 * later in this run) is looked up again at the end; one that never arrives is reported.
+	 */
+	template <typename MeshType, typename SlotType>
+	void FillMaterialSlots(FBuildContext& Ctx, MeshType* Mesh, TArray<SlotType>& Slots, FRJ Cooked, TArray<SlotType>& (*SlotsOf)(MeshType&))
+	{
+		if (Cooked.Num() > 0 && Slots.Num() != Cooked.Num())
+		{
+			Slots.Reset();
+			for (int32 I = 0; I < Cooked.Num(); ++I)
+			{
+				const FName Name(*Cooked[I].GetString(TEXT("slot")));
+				Slots.Add(SlotType(nullptr, Name, Name));
+			}
+		}
+		for (int32 I = 0; I < Cooked.Num(); ++I)
+		{
+			const FString Path = Cooked[I].GetString(TEXT("material"));
+			if (Path.IsEmpty()) continue;
+			if (UMaterialInterface* Material = PayloadMaterial(Ctx, Cooked[I]))
+			{
+				Slots[I].MaterialInterface = Material;
+				continue;
+			}
+			FImportSession* Session = &Ctx.Session; // runs the callbacks itself
+			Session->AfterImport.Add([Session, Weak = TWeakObjectPtr<MeshType>(Mesh), I, Target = Session->RemapSoftPath(Path), SlotsOf]()
+			{
+				MeshType* M = Weak.Get();
+				if (!M || !SlotsOf(*M).IsValidIndex(I)) return;
+				if (UMaterialInterface* Material = LoadObject<UMaterialInterface>(nullptr, *Target, nullptr, LOAD_NoWarn | LOAD_Quiet))
+				{
+					SlotsOf(*M)[I].MaterialInterface = Material;
+					M->MarkPackageDirty();
+				}
+				else Session->Warn(FString::Printf(TEXT("%s: material %s of slot %d is not in the project"), *M->GetOutermost()->GetName(), *Target, I));
+			});
+		}
+	}
+
 	// ------------------------------------------------------------------ static mesh
 
 	/**
@@ -251,16 +292,9 @@ namespace
 				return false;
 			}
 
-			// Material slots: cooked StaticMaterials when present, else the decoded list.
 			TArray<FStaticMaterial>& Materials = Mesh->GetStaticMaterials();
 			const FRJ PayloadMats = H.Get(TEXT("materials"));
-			if (Materials.Num() == 0)
-			{
-				for (int32 I = 0; I < PayloadMats.Num(); ++I)
-				{
-					Materials.Add(FStaticMaterial(PayloadMaterial(Ctx, PayloadMats[I]), FName(*PayloadMats[I].GetString(TEXT("slot")))));
-				}
-			}
+			FillMaterialSlots<UStaticMesh, FStaticMaterial>(Ctx, Mesh, Materials, PayloadMats, [](UStaticMesh& M) -> TArray<FStaticMaterial>& { return M.GetStaticMaterials(); });
 			TArray<FName> Names;
 			for (const FStaticMaterial& M : Materials) Names.Add(M.MaterialSlotName);
 			Names = UniqueSlotNames(Names);
@@ -484,14 +518,7 @@ namespace
 
 			TArray<FSkeletalMaterial>& Materials = Mesh->GetMaterials();
 			const FRJ PayloadMats = H.Get(TEXT("materials"));
-			if (Materials.Num() == 0)
-			{
-				for (int32 I = 0; I < PayloadMats.Num(); ++I)
-				{
-					const FName Slot(*PayloadMats[I].GetString(TEXT("slot")));
-					Materials.Add(FSkeletalMaterial(PayloadMaterial(Ctx, PayloadMats[I]), Slot, Slot));
-				}
-			}
+			FillMaterialSlots<USkeletalMesh, FSkeletalMaterial>(Ctx, Mesh, Materials, PayloadMats, [](USkeletalMesh& M) -> TArray<FSkeletalMaterial>& { return M.GetMaterials(); });
 			TArray<FName> Names;
 			for (const FSkeletalMaterial& M : Materials) Names.Add(M.MaterialSlotName);
 			Names = UniqueSlotNames(Names);
