@@ -8,6 +8,7 @@
 #include "Sound/SoundWaveProcedural.h"
 #include "Sound/SoundCue.h"
 #include "Sound/SoundNode.h"
+#include "Sound/SoundNodeAssetReferencer.h"
 #include "Audio.h"
 #include "AudioDecompress.h"
 #include "Interfaces/IAudioFormat.h"
@@ -359,6 +360,8 @@ namespace
 					GraphNode->NodePosY = 140 * Row++;
 				}
 			}
+			// Wave players hold their waves as soft references: load them, or the cached duration is 0.
+			for (USoundNode* Node : Cue->AllNodes) if (USoundNodeAssetReferencer* R = Cast<USoundNodeAssetReferencer>(Node)) R->LoadAsset();
 			Cue->CacheAggregateValues();
 		}
 	};
