@@ -238,6 +238,43 @@ fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedG
     Ok(())
 }
 
+/// A graph as what each pin computes, with node order and layout left out: every pin's subtree
+/// as one structural string, plus the node count and the notes.
+fn canonical(graph: &Value) -> Value {
+    let Some(nodes) = graph["nodes"].as_array() else { return graph.clone() };
+    fn key(nodes: &[Value], n: usize, memo: &mut Vec<Option<String>>, depth: usize) -> String {
+        if let Some(k) = &memo[n] {
+            return k.clone();
+        }
+        let mut node = nodes[n].clone();
+        let mut inputs = Vec::new();
+        if let Some(obj) = node.as_object_mut() {
+            obj.remove("pos");
+            if let Some(Value::Object(ins)) = obj.remove("in") {
+                let mut names: Vec<_> = ins.keys().cloned().collect();
+                names.sort();
+                for name in names {
+                    let l = &ins[&name];
+                    let target = l[0].as_u64().unwrap_or(0) as usize;
+                    let sub = if target < nodes.len() && depth < 512 { key(nodes, target, memo, depth + 1) } else { "?".into() };
+                    inputs.push(format!("{name}:{sub}#{}#{}", l[1], l[2]));
+                }
+            }
+        }
+        let k = format!("({node}{{{}}})", inputs.join(","));
+        memo[n] = Some(k.clone());
+        k
+    }
+    let mut memo = vec![None; nodes.len()];
+    let mut out = serde_json::Map::new();
+    for (pin, l) in graph["pins"].as_object().into_iter().flatten() {
+        let target = l[0].as_u64().unwrap_or(0) as usize;
+        let k = if target < nodes.len() { key(nodes, target, &mut memo, 0) } else { "?".into() };
+        out.insert(pin.clone(), json!(format!("{k}#{}#{}", l[1], l[2])));
+    }
+    json!({ "pins": out, "nodes": nodes.len(), "notes": graph["notes"], "switches": graph["switches"], "tangentSpaceNormal": graph["tangentSpaceNormal"] })
+}
+
 /// Runs the material decodes the bridge's scan deferred, in Rust, filling in their outcome. With
 /// `compare`, also asks the bridge's C# decompiler and records a mismatch as a failure.
 fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Option<&PathBuf>) {
@@ -259,6 +296,9 @@ fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Op
                 continue;
             }
         };
+        for k in ["sourceMs", "decompileMs"] {
+            obj.insert(k.into(), rust[k].clone());
+        }
         match rust["error"].as_str() {
             Some(e) => {
                 obj.insert("ok".into(), json!(false));
@@ -276,7 +316,7 @@ fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Op
             .and_then(|f| crate::game::parse_frame(&f).map(|(h, _)| h))
             .unwrap_or_else(|| json!({ "error": "C# request failed" }));
         obj.insert("csMs".into(), json!(t.elapsed().as_secs_f64() * 1000.0));
-        let same = cs["graph"] == rust["graph"] && cs["error"].is_null() == rust["error"].is_null();
+        let same = canonical(&cs["graph"]) == canonical(&rust["graph"]) && cs["error"].is_null() == rust["error"].is_null();
         if !same {
             obj.insert("ok".into(), json!(false));
             let what = if cs["graph"].is_null() != rust["graph"].is_null() {

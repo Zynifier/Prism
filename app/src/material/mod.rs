@@ -46,9 +46,13 @@ fn names_of(v: &Value) -> Vec<String> {
 pub fn material_graph(bridge: &Bridge, req: &Value) -> Result<Vec<u8>, String> {
     let mut source_req = req.clone();
     source_req["op"] = json!("material_source");
+    let started = std::time::Instant::now();
     let frame = bridge.request(&source_req.to_string())?;
+    let source_ms = started.elapsed().as_secs_f64() * 1000.0;
     let (src, blob) = parse_frame(&frame).ok_or("bad material_source frame")?;
-    let header = answer(&src, blob);
+    let mut header = answer(&src, blob);
+    header["sourceMs"] = json!(source_ms);
+    header["decompileMs"] = json!(started.elapsed().as_secs_f64() * 1000.0 - source_ms);
     Ok(header_frame(&header))
 }
 
