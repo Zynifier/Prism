@@ -45,7 +45,9 @@ namespace
 			}
 			if (!RowStruct)
 			{
-				Ctx.Warn(TEXT("data table has no row struct"));
+				// A table class that only carries properties has no rows to read.
+				if (Ctx.Json().Get(TEXT("Rows")).Num() == 0) return true;
+				Ctx.Warn(TEXT("data table has rows but no row struct"));
 				return false;
 			}
 			const FRJ Rows = Ctx.Json().Get(TEXT("Rows"));
