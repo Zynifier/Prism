@@ -34,7 +34,7 @@ public static unsafe partial class Bridge
         USoundWave => "audio",
         UVectorFieldStatic => "vector_field",
         UFontFace => "font_face",
-        UMaterial or UMaterialFunction => "material_graph",
+        UMaterial => "material_graph", // a material function keeps its expressions and has no shader map
         _ => null,
     };
 
