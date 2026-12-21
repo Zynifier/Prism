@@ -221,6 +221,17 @@ impl GraphBuilder<'_> {
         self.w.node(id)
     }
 
+    /// True when a node only ever yields comparison results, which the graph keeps as 1 or 0.
+    fn is_mask(&self, id: NodeId) -> bool {
+        let n = self.n(id);
+        match n.op.as_str() {
+            "lt" | "ge" | "eq" | "ne" | "ilt" | "ult" | "ige" | "uge" | "ieq" | "ine" => true,
+            "and" | "or" | "mask" | "append" => !n.args.is_empty() && n.args.iter().all(|a| self.is_mask(a.node)),
+            "movc" => n.args.len() == 3 && self.is_mask(n.args[1].node) && self.is_mask(n.args[2].node),
+            _ => false,
+        }
+    }
+
     fn run(&mut self) -> Value {
         let mut pins = Map::new();
         let mut tangent_space = true;
@@ -704,6 +715,11 @@ impl GraphBuilder<'_> {
                     let y = a(self, 0);
                     return self.op("Multiply", &[("A", x), ("B", y)]);
                 }
+                // The graph's comparisons give 1 or 0, not all-ones masks: ANDing one with a value
+                // selects the value, which is a product; bitwise AND of 1.0's bits would garble it.
+                if n.args.iter().any(|x| self.is_mask(x.node)) {
+                    op2!("Multiply");
+                }
                 custom2!("asfloat(asuint(a) & asuint(b))");
             }
             "movc" => {
@@ -725,6 +741,7 @@ impl GraphBuilder<'_> {
             "ine" => custom2!("a != b"),
             "ishl" => custom2!("a * exp2(b)"),
             "ishr" | "ushr" => custom2!("floor(a / exp2(b))"),
+            "or" if n.args.iter().all(|x| self.is_mask(x.node)) => op2!("Max"),
             "or" => custom2!("asfloat(asuint(a) | asuint(b))"),
             "xor" => custom2!("asfloat(asuint(a) ^ asuint(b))"),
             "sincos" | "sin" => {
@@ -1779,6 +1796,22 @@ fn fold1(cls: &str, a: &[f32]) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::fmt_f32;
+
+    #[test]
+    fn comparison_mask_and_value_is_a_product() {
+        use super::super::dxbc::{Arg, Node, Wiring};
+        let arg = |node| Arg { node, ..Default::default() };
+        let mut w = Wiring { shader_type: "Pixel".into(), ..Default::default() };
+        let x = w.nodes.len(); w.nodes.push(Node { op: "input".into(), detail: "v0".into(), ..Default::default() });
+        let y = w.nodes.len(); w.nodes.push(Node { op: "input".into(), detail: "v1".into(), ..Default::default() });
+        let lt = w.nodes.len(); w.nodes.push(Node { op: "lt".into(), args: vec![arg(x), arg(y)], ..Default::default() });
+        let and = w.nodes.len(); w.nodes.push(Node { op: "and".into(), args: vec![arg(lt), arg(y)], ..Default::default() });
+        w.pins.push(("Base Color".into(), and));
+        let g = super::build(&super::super::legacy::ExpressionSet::default(), w);
+        let text = g.to_string();
+        assert!(text.contains("\"Multiply\""), "{text}");
+        assert!(!text.contains("asuint(a) & asuint(b)"), "{text}");
+    }
 
     #[test]
     fn formats_like_dotnet() {
