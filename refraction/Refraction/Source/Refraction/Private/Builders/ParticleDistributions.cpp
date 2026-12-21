@@ -165,7 +165,38 @@ namespace
 	}
 }
 
+namespace
+{
+	// A distribution still empty after restoring (no baked table, or one that could not be read) gets
+	// a copy of the class default's: modules dereference it when they compile, so null crashes on load.
+	void FillMissing(UObject* Owner, const UStruct* Struct, void* Container, const void* Default)
+	{
+		for (TFieldIterator<FProperty> It(Struct); It; ++It)
+		{
+			FStructProperty* SP = CastField<FStructProperty>(*It);
+			if (!SP || It->ArrayDim != 1) continue;
+			void* Value = SP->ContainerPtrToValuePtr<void>(Container);
+			const void* DefValue = SP->ContainerPtrToValuePtr<void>(Default);
+			const FName Name = SP->Struct->GetFName();
+			if (Name != TEXT("RawDistributionFloat") && Name != TEXT("RawDistributionVector"))
+			{
+				FillMissing(Owner, SP->Struct, Value, DefValue);
+				continue;
+			}
+			FObjectPropertyBase* Dist = FindFProperty<FObjectPropertyBase>(SP->Struct, TEXT("Distribution"));
+			if (!Dist || Dist->GetObjectPropertyValue_InContainer(Value)) continue;
+			if (UObject* Def = Dist->GetObjectPropertyValue_InContainer(DefValue))
+			{
+				Dist->SetObjectPropertyValue_InContainer(Value, DuplicateObject(Def, Owner));
+			}
+		}
+	}
+}
+
 int32 RefractionRestoreDistributions(UObject* Object, FRJ Properties)
 {
-	return Object ? RestoreIn(Object, Object->GetClass(), Object, Properties) : 0;
+	if (!Object) return 0;
+	const int32 Count = RestoreIn(Object, Object->GetClass(), Object, Properties);
+	FillMissing(Object, Object->GetClass(), Object, Object->GetClass()->GetDefaultObject());
+	return Count;
 }
