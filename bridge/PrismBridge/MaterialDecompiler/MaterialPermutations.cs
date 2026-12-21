@@ -136,11 +136,11 @@ public static class MaterialPermutations
         return groups.Values.ToList();
     }
 
-    /// <summary>A package's .uasset and .uexp as one buffer, and its name map.</summary>
-    public static (byte[] Bytes, string[] Names)? PackageBytes(AbstractFileProvider provider, string packagePath)
+    /// <summary>A package's header (.uasset, or .umap) and .uexp as one buffer, and its name map.</summary>
+    public static (byte[] Bytes, string[] Names)? PackageBytes(AbstractFileProvider provider, string packagePath, string extension = ".uasset")
     {
-        var path = packagePath.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase) ? packagePath[..^7] : packagePath;
-        if (!provider.TryGetGameFile(path + ".uasset", out var head)) return null;
+        var path = packagePath.EndsWith(extension, StringComparison.OrdinalIgnoreCase) ? packagePath[..^extension.Length] : packagePath;
+        if (!provider.TryGetGameFile(path + extension, out var head)) return null;
         if (provider.LoadPackage(head) is not Package package) return null;
         var a = head.Read();
         var b = provider.TryGetGameFile(path + ".uexp", out var uexp) ? uexp.Read() : [];
@@ -208,6 +208,104 @@ public static class MaterialPermutations
             ["differing"] = differing,
             ["groups"] = outGroups,
         };
+    }
+
+    /// <summary>A compiled landscape layer combination in a map: its material chain's root and the layers it paints.</summary>
+    private sealed record LandscapeCombination(string Root, string Source, string[] Layers);
+
+    /// <summary>The combinations each map holds, by package name; a map is read once.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, LandscapeCombination[]> LandscapeMaps = new(StringComparer.OrdinalIgnoreCase);
+    private static AbstractFileProvider? _landscapeOwner;
+
+    /// <summary>Map packages sent for a landscape material.</summary>
+    public const int LandscapePackages = 2;
+
+    /// <summary>
+    /// The maps whose landscapes compiled this material: `[{ source, bytes, names }]`, those with
+    /// the most paint layers first. A landscape material's own shader map has no layers at all;
+    /// only the landscape's material instances, which live in the map, compile them, one shader
+    /// map per layer combination. Null when no landscape uses the material.
+    /// </summary>
+    public static JArray? Landscapes(AbstractFileProvider provider, UObject root, Func<byte[], int> write, List<string> log)
+    {
+        var (referencers, classes) = Registry(provider, log);
+        if (referencers is null) return null;
+        // Maps that reference the material or an instance of it.
+        var rootName = MaterialTextures.MountPath(root.Owner?.Name ?? "");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { rootName };
+        var queue = new Queue<string>([rootName]);
+        var maps = new List<string>();
+        while (queue.TryDequeue(out var at))
+        {
+            if (!referencers.TryGetValue(at, out var refs)) continue;
+            foreach (var r in refs)
+            {
+                if (!classes!.TryGetValue(r, out var cls) || !seen.Add(r)) continue;
+                if (cls == "World") maps.Add(r);
+                else if (cls.StartsWith("MaterialInstance", StringComparison.Ordinal)) queue.Enqueue(r);
+            }
+        }
+        if (maps.Count == 0) return null;
+        lock (RegistryLock)
+        {
+            if (_landscapeOwner != provider) LandscapeMaps.Clear();
+            _landscapeOwner = provider;
+        }
+
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        Parallel.ForEach(maps, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, map =>
+        {
+            if (LandscapeMaps.ContainsKey(map)) return;
+            try { LandscapeMaps[map] = Combinations(provider, map); }
+            catch (Exception e) { errors.Enqueue($"{map}: {e.Message}"); }
+        });
+        log.AddRange(errors.Take(5));
+
+        var rootPath = root.GetPathName();
+        var found = maps
+            .Select(m => (Map: m, Own: LandscapeMaps.GetValueOrDefault(m, []).Where(c => string.Equals(c.Root, rootPath, StringComparison.OrdinalIgnoreCase)).ToArray()))
+            .Where(m => m.Own.Length > 0)
+            .OrderByDescending(m => m.Own.Max(c => c.Layers.Length)).ThenBy(m => m.Map, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (found.Count == 0) return null;
+        var result = new JArray();
+        // The fullest map, then maps that add a layer no earlier one has.
+        var covered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (map, own) in found)
+        {
+            if (result.Count >= LandscapePackages) break;
+            var layers = own.SelectMany(c => c.Layers).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (result.Count > 0 && layers.All(covered.Contains)) continue;
+            if (PackageBytes(provider, map, ".umap") is not { } pkg) continue;
+            covered.UnionWith(layers);
+            result.Add(new JObject
+            {
+                ["source"] = own[0].Source,
+                ["bytes"] = new JArray(write(pkg.Bytes), pkg.Bytes.Length),
+                ["names"] = new JArray(pkg.Names.Select(n => (JToken)n)),
+            });
+        }
+        log.Add($"landscape: {found.Count} map(s) use the material, layers {string.Join(", ", covered)}");
+        return result.Count > 0 ? result : null;
+    }
+
+    private static LandscapeCombination[] Combinations(AbstractFileProvider provider, string map)
+    {
+        const string cls = "LandscapeMaterialInstanceConstant";
+        if (provider.LoadPackage(map + ".umap") is not Package package || package.NameMap.All(n => n.Name != cls)) return [];
+        var list = new List<LandscapeCombination>();
+        for (var i = 0; i < package.ExportMap.Length; i++)
+        {
+            if (package.ExportMap[i].ClassName != cls) continue;
+            // Per-component instances share a combination instance's shader map and have none of their own.
+            if (package.ExportsLazy[i].Value is not UMaterialInstance { bHasStaticPermutationResource: true } mi) continue;
+            var layers = (mi.StaticParameters?.TerrainLayerWeightParameters ?? [])
+                .Where(l => l.WeightmapIndex >= 0).Select(l => l.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            UObject? at = mi;
+            for (var guard = 0; at is UMaterialInstance step && guard < 32; guard++) at = step.Parent?.Load();
+            if (at is not null) list.Add(new LandscapeCombination(at.GetPathName(), mi.GetPathName(), layers));
+        }
+        return list.ToArray();
     }
 
     /// <summary>Package name ("/Game/X") to the packages that reference it, and to its main asset's class.</summary>

@@ -986,6 +986,8 @@ public static unsafe partial class Bridge
             try { frame.Header["switches"] = MaterialDecompiler.MaterialPermutations.Sources(Provider, material, b => frame.Write(b), log); }
             catch (Exception e) { log.Add("static switches: " + e.Message); }
         }
+        try { if (MaterialDecompiler.MaterialPermutations.Landscapes(Provider, material, b => frame.Write(b), log) is { } maps) frame.Header["landscapes"] = maps; }
+        catch (Exception e) { log.Add("landscapes: " + e.Message); }
         if (log.Count > 0) frame.Header["log"] = new JArray(log.Take(20).Select(l => (JToken)l));
         return frame;
     }
