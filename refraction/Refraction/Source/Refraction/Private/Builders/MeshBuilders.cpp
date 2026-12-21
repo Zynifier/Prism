@@ -502,7 +502,7 @@ namespace
 				const FString Text = Curves[I].GetString(TEXT("name"));
 				if (Text.IsEmpty() || Text == TEXT("None")) continue;
 				const FName Name(*Text);
-				Skeleton->AddCurveMetaData(Name, false);
+				Skeleton->AddCurveMetaData(Name);
 				FCurveMetaData* Meta = Skeleton->GetCurveMetaData(Name);
 				if (!Meta) continue;
 				Meta->Type.bMaterial = Curves[I].GetBool(TEXT("material"));
