@@ -56,6 +56,9 @@ int32 RefractionRunImport(const FString& Params)
 	if (FParse::Param(*Params, TEXT("skipexisting"))) Session.OverwriteExistingOverride = false;
 	else if (FParse::Param(*Params, TEXT("overwrite"))) Session.OverwriteExistingOverride = true;
 	Session.bForceSave = true;
+	// -exclude=A;B: packages to leave out, e.g. one that crashes the editor, so the rest still imports with its references.
+	FString Exclude;
+	if (FParse::Value(*Params, TEXT("exclude="), Exclude, false)) Exclude.TrimQuotes().ParseIntoArray(Session.ExtraBlacklist, TEXT(";"), true);
 	FString Error;
 	if (Depth < 0)
 	{

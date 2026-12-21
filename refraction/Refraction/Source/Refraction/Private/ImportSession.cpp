@@ -882,6 +882,7 @@ void FImportSession::Start(const TArray<FString>& InRoots, int32 InDepth, int64 
 			return nullptr;
 		}
 		if (OverwriteExistingOverride.IsSet()) Settings.bOverwriteExisting = OverwriteExistingOverride.GetValue();
+		Settings.BlacklistAssets.Append(ExtraBlacklist);
 		// Engine content stays the project's own unless it is redirected.
 		const FString Full = Request + TEXT(",\"skipPrefixes\":[") + (Settings.bRedirectEngineContent ? TEXT("") : TEXT("\"Engine/\"")) + TEXT("]}");
 		TSharedPtr<FPrismFrame> Frame = MakeShared<FPrismFrame>();

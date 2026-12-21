@@ -199,6 +199,8 @@ public:
 	TOptional<bool> OverwriteExistingOverride;
 	/** Save every touched package at the end, whatever the save settings say: a commandlet exits without saving dirty packages. */
 	bool bForceSave = false;
+	/** Packages left out of this session, as if blacklisted (the commandlet's -exclude=). */
+	TArray<FString> ExtraBlacklist;
 
 	// ---- used by the applier and builders
 
