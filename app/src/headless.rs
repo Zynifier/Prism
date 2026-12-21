@@ -4,8 +4,7 @@
 //!   reads every package of the game the way an import would (see the bridge's `scan`
 //!   request) and writes `scan.jsonl` (one line per package) and `scan-summary.txt` (failures
 //!   grouped by message, slowest packages) to the output folder. Material graphs are decompiled
-//!   here (Rust) after the bridge's scan; `--compare-materials` also runs the bridge's own C#
-//!   decompiler and writes every graph that differs to `<out>/compare/`.
+//!   here (Rust) after the bridge's scan.
 //! * `prism --serve --profile <name>` loads the profile and runs the Refraction server until
 //!   stopped, so `UnrealEditor-Cmd -run=RefractionImport` can import without the app's window.
 
@@ -183,7 +182,6 @@ impl Totals {
 fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedGame) -> Result<(), String> {
     let filter = arg(args, "--filter").map(|f| f.to_ascii_lowercase());
     let decode = !args.iter().any(|a| a == "--no-decode");
-    let compare = args.iter().any(|a| a == "--compare-materials");
     let threads = arg(args, "--threads").and_then(|t| t.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| "prism-scan".into()));
@@ -216,7 +214,7 @@ fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedG
                     Err(e) => json!({ "error": e }),
                 };
                 let mut header = header;
-                decode_materials(bridge, path, &mut header, compare.then_some(&out));
+                decode_materials(bridge, path, &mut header);
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 let mut line = header.clone();
                 line["path"] = json!(path);
@@ -238,49 +236,8 @@ fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedG
     Ok(())
 }
 
-/// A graph as what each pin computes, with node order and layout left out: every pin's subtree
-/// as one structural hash, plus the node count and the notes. Hashes, not strings: a subtree
-/// string repeats every shared node at each use, which grows exponentially on large graphs.
-fn canonical(graph: &Value) -> Value {
-    use std::hash::{Hash, Hasher};
-    let Some(nodes) = graph["nodes"].as_array() else { return graph.clone() };
-    fn key(nodes: &[Value], n: usize, memo: &mut Vec<Option<u64>>, depth: usize) -> u64 {
-        if let Some(k) = memo[n] {
-            return k;
-        }
-        let mut node = nodes[n].clone();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Some(obj) = node.as_object_mut() {
-            obj.remove("pos");
-            if let Some(Value::Object(ins)) = obj.remove("in") {
-                let mut names: Vec<_> = ins.keys().cloned().collect();
-                names.sort();
-                for name in names {
-                    let l = &ins[&name];
-                    let target = l[0].as_u64().unwrap_or(0) as usize;
-                    let sub = if target < nodes.len() && depth < 512 { key(nodes, target, memo, depth + 1) } else { 0 };
-                    (name.as_str(), sub, l[1].to_string(), l[2].to_string()).hash(&mut h);
-                }
-            }
-        }
-        node.to_string().hash(&mut h);
-        let k = h.finish();
-        memo[n] = Some(k);
-        k
-    }
-    let mut memo = vec![None; nodes.len()];
-    let mut out = serde_json::Map::new();
-    for (pin, l) in graph["pins"].as_object().into_iter().flatten() {
-        let target = l[0].as_u64().unwrap_or(0) as usize;
-        let k = if target < nodes.len() { key(nodes, target, &mut memo, 0) } else { 0 };
-        out.insert(pin.clone(), json!(format!("{k:016x}#{}#{}", l[1], l[2])));
-    }
-    json!({ "pins": out, "nodes": nodes.len(), "notes": graph["notes"], "switches": graph["switches"], "tangentSpaceNormal": graph["tangentSpaceNormal"] })
-}
-
-/// Runs the material decodes the bridge's scan deferred, in Rust, filling in their outcome. With
-/// `compare`, also asks the bridge's C# decompiler and records a mismatch as a failure.
-fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Option<&PathBuf>) {
+/// Runs the material decodes the bridge's scan deferred, in Rust, filling in their outcome.
+fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value) {
     let Some(decodes) = header.get_mut("decodes").and_then(Value::as_array_mut) else { return };
     for d in decodes.iter_mut().filter(|d| d["deferred"].as_bool() == Some(true)) {
         let export = d["export"].as_str().unwrap_or_default().to_string();
@@ -311,40 +268,12 @@ fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Op
                 obj.insert("ok".into(), json!(true));
             }
         }
-        let Some(out) = compare else { continue };
-        let t = Instant::now();
-        let cs = bridge
-            .request(&req.to_string())
-            .ok()
-            .and_then(|f| crate::game::parse_frame(&f).map(|(h, _)| h))
-            .unwrap_or_else(|| json!({ "error": "C# request failed" }));
-        obj.insert("csMs".into(), json!(t.elapsed().as_secs_f64() * 1000.0));
-        let same = canonical(&cs["graph"]) == canonical(&rust["graph"]) && cs["error"].is_null() == rust["error"].is_null();
-        if !same {
-            obj.insert("ok".into(), json!(false));
-            let what = if cs["graph"].is_null() != rust["graph"].is_null() {
-                format!("Rust and C# disagree on success (C#: {}, Rust: {})", cs["error"].as_str().unwrap_or("ok"), rust["error"].as_str().unwrap_or("ok"))
-            } else {
-                format!(
-                    "graphs differ (C# {} nodes, Rust {} nodes)",
-                    cs["graph"]["nodes"].as_array().map_or(0, |a| a.len()),
-                    rust["graph"]["nodes"].as_array().map_or(0, |a| a.len())
-                )
-            };
-            obj.insert("error".into(), json!(what));
-            let dir = out.join("compare");
-            let _ = std::fs::create_dir_all(&dir);
-            let stem: String = format!("{path}.{export}").chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '_' { c } else { '_' }).collect();
-            let _ = std::fs::write(dir.join(format!("{stem}.cs.json")), serde_json::to_string_pretty(&cs).unwrap_or_default());
-            let _ = std::fs::write(dir.join(format!("{stem}.rs.json")), serde_json::to_string_pretty(&rust).unwrap_or_default());
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical, normalize};
-    use serde_json::json;
+    use super::normalize;
 
     #[test]
     fn groups_messages() {
@@ -352,30 +281,4 @@ mod tests {
         assert_eq!(normalize("Invalid bool value (1065353216)"), "Invalid bool value (#)");
     }
 
-    #[test]
-    fn canonical_ignores_order_and_handles_shared_nodes() {
-        // 64 Add nodes, each using the previous one twice: a subtree string would be 2^64 long.
-        let mut nodes = vec![json!({ "class": "Constant", "props": { "R": "1" }, "pos": [0, 0] })];
-        for i in 0..64 {
-            nodes.push(json!({ "class": "Add", "in": { "A": [i, 0, ""], "B": [i, 0, ""] }, "pos": [i, 0] }));
-        }
-        let a = json!({ "nodes": nodes, "pins": { "BaseColor": [64, 0, ""] } });
-        // Same graph with the node list reversed and the links remapped.
-        let n = nodes.len();
-        let remap = |i: usize| n - 1 - i;
-        let mut rev: Vec<_> = nodes.iter().rev().cloned().collect();
-        for node in rev.iter_mut() {
-            if let Some(ins) = node["in"].as_object_mut() {
-                for l in ins.values_mut() {
-                    l[0] = json!(remap(l[0].as_u64().unwrap() as usize));
-                }
-            }
-            node["pos"] = json!([9, 9]);
-        }
-        let b = json!({ "nodes": rev, "pins": { "BaseColor": [remap(64), 0, ""] } });
-        assert_eq!(canonical(&a), canonical(&b));
-        let mut c = b.clone();
-        c["nodes"][n - 1]["props"]["R"] = json!("2");
-        assert_ne!(canonical(&a), canonical(&c));
-    }
 }
