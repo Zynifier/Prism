@@ -757,12 +757,23 @@ public static unsafe partial class Bridge
     private static Frame Animation(JObject req)
     {
         var sequence = LoadExport<UAnimSequence>(req);
-        // ConvertAnims rebuilds a valid additive on its base pose itself (and its result then
-        // reports the base sequence as its original); anything else keeps the stored deltas.
+        // A valid additive is rebuilt on its base pose: by AdditiveRebuild when the base is another
+        // sequence, by ConvertAnims when it is the reference pose. Anything else keeps the stored deltas.
         var additiveApplied = false;
         string? additiveError = null;
-        CAnimSet? set;
-        try
+        CAnimSet? set = null;
+        FTransform[][]? rebuilt = null;
+        if (AdditiveRebuild.Applies(sequence))
+        {
+            // Additive against another sequence: rebuilt here, on the right base frames.
+            try
+            {
+                rebuilt = AdditiveRebuild.Rebuild(sequence, out set);
+                additiveApplied = true;
+            }
+            catch (Exception e) { additiveError = $"base pose did not convert ({e.Message.Split('\n')[0]})"; }
+        }
+        if (rebuilt is null) try
         {
             set = AnimConverter.ConvertAnims(sequence);
             additiveApplied = sequence.IsValidAdditive();
@@ -793,7 +804,13 @@ public static unsafe partial class Bridge
             {
                 FQuat q = FQuat.Identity;
                 FVector p = FVector.ZeroVector, s = FVector.OneVector;
-                track.GetBoneTransform(f, frames, ref q, ref p, ref s);
+                if (rebuilt is not null && f < rebuilt.Length && b < rebuilt[f].Length)
+                {
+                    q = rebuilt[f][b].Rotation;
+                    p = rebuilt[f][b].Translation;
+                    s = rebuilt[f][b].Scale3D;
+                }
+                else track.GetBoneTransform(f, frames, ref q, ref p, ref s);
                 var o = f * 10;
                 data[o] = p.X; data[o + 1] = p.Y; data[o + 2] = p.Z;
                 data[o + 3] = q.X; data[o + 4] = q.Y; data[o + 5] = q.Z; data[o + 6] = q.W;
