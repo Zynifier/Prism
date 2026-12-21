@@ -758,7 +758,11 @@ namespace
 			Graph->GetNodesOfClass(Entries);
 			if (Entries.Num() != 1) return;
 			UK2Node_FunctionEntry* Entry = Entries[0];
-			const uint64 Flags = ParseFlags(FlagsText, GFunctionFlags, UE_ARRAY_COUNT(GFunctionFlags));
+			uint64 Flags = ParseFlags(FlagsText, GFunctionFlags, UE_ARRAY_COUNT(GFunctionFlags));
+			// Older compilers let child Blueprints call (and call the parent version of) a private
+			// function; current ones refuse. Protected keeps it hidden from other classes and lets the
+			// children that were cooked calling it still compile.
+			if (Flags & FUNC_Private) Flags = (Flags & ~FUNC_Private) | FUNC_Protected;
 			Entry->SetExtraFlags((int32)(Flags & (FUNC_BlueprintPure | FUNC_Const | FUNC_Static | FUNC_Public | FUNC_Protected | FUNC_Private | FUNC_BlueprintCallable | FUNC_BlueprintEvent | FUNC_Exec)));
 			UK2Node_FunctionResult* Result = nullptr;
 			for (const FRJ& Param : PropertyList(Ctx, F))
