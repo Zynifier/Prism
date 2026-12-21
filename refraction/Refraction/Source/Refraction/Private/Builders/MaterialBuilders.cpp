@@ -556,7 +556,14 @@ namespace
 			{TEXT("PixelDepthOffset"), MP_PixelDepthOffset}, {TEXT("Refraction"), MP_Refraction},
 		};
 		const EMaterialProperty* P = Pins.Find(Pin);
-		return P ? *P : MP_MAX;
+		if (P) return *P;
+		// Customized UVs the vertex shader computes: "CustomizedUV0" .. "CustomizedUV7".
+		if (Pin.StartsWith(TEXT("CustomizedUV")))
+		{
+			const int32 Index = FCString::Atoi(*Pin.RightChop(12));
+			if (Index >= 0 && Index < 8) return (EMaterialProperty)(MP_CustomizedUVs0 + Index);
+		}
+		return MP_MAX;
 	}
 
 	/** Sets an input from a `[node, output, "mask"]` link. */
@@ -773,6 +780,8 @@ namespace
 			FExpressionInput* In = Property == MP_MAX ? nullptr : Material->GetExpressionInputForProperty(Property);
 			if (!In || !Made.IsValidIndex(From) || !Made[From]) continue;
 			Wire(*In, Made[From], Link);
+			if (Property >= MP_CustomizedUVs0 && Property <= MP_CustomizedUVs7)
+				Material->NumCustomizedUVs = FMath::Max(Material->NumCustomizedUVs, int32(Property - MP_CustomizedUVs0) + 1);
 			++Connected;
 		}
 		Material->bTangentSpaceNormal = Graph.GetBool(TEXT("tangentSpaceNormal"), true);
