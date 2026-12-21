@@ -33,6 +33,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # The bridge and the native libraries it loads (SkiaSharp, CUE4Parse natives) stay together.
   find "$DIST/bridge-$RID" -maxdepth 1 \( -name "*.dylib" -o -name "*.so" \) -exec cp {} "$APP/Contents/Frameworks/" \;
   mkdir -p "$APP/Contents/Resources"
+  cp -R "$ROOT/plugins" "$APP/Contents/Resources/plugins"
   iconutil -c icns "$ROOT/assets/logo/prism.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
   cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -59,5 +60,6 @@ else
   mkdir -p "$OUT"
   cp "$TARGET/release/prism" "$OUT/Prism"
   find "$DIST/bridge-$RID" -maxdepth 1 \( -name "*.dylib" -o -name "*.so" \) -exec cp {} "$OUT/" \;
+  rm -rf "$OUT/plugins" && cp -R "$ROOT/plugins" "$OUT/plugins"
   echo "==> Done: $OUT/Prism"
 fi

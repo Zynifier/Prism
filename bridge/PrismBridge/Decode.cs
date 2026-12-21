@@ -63,7 +63,7 @@ public static unsafe partial class Bridge
         {
             var req = JObject.Parse(Utf8In(requestPtr));
             var op = (string?)req["op"] ?? throw new ArgumentException("op is required.");
-            UseMeshLayout(_ue53Layout);
+            UseGameFixes();
             using var packages = PrismProvider.CacheRequestPackages();
             var frame = op switch
             {
@@ -197,7 +197,7 @@ public static unsafe partial class Bridge
     private static Frame PackageJson(JObject req)
     {
         var file = PackageFile(ReqPath(req));
-        var package = ReadCookedPackage(file);
+        var package = Provider.LoadPackage(file);
         // The cooked exports are read first, with the game's mappings, before any companion export.
         var json = JsonConvert.SerializeObject(Bridge.RuntimeExports(package), CompactJson);
         var frame = new Frame();
@@ -494,7 +494,7 @@ public static unsafe partial class Bridge
     /// six are [offset, bytes] into the blob.
     private static Frame StaticMesh(JObject req)
     {
-        var mesh = LoadStaticMesh(req, out var heard);
+        var mesh = LoadWithFailures<UStaticMesh>(req, out var heard);
         var readError = string.Join(" | ", heard.Where(h => h.Name == mesh.Name || h.Name == "").Select(h => h.Error));
         var nanite = ((string?)req["nanite"]) switch
         {
@@ -534,7 +534,7 @@ public static unsafe partial class Bridge
     /// bone indices (u16) and weights (f32) for all influences in order.
     private static Frame SkeletalMesh(JObject req)
     {
-        var mesh = LoadSkeletalMesh(req, out var heard);
+        var mesh = LoadWithFailures<USkeletalMesh>(req, out var heard);
         if (!MeshConverter.TryConvert(mesh, out var dto, Quality(req)) || dto is null)
         {
             var readError = string.Join(" | ", heard.Where(h => h.Name == mesh.Name || h.Name == "").Select(h => h.Error));

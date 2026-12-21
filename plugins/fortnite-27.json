@@ -1,0 +1,12 @@
+{
+  "id": "fortnite-27",
+  "name": "Fortnite 27.x (UE 5.4)",
+  "description": "Unversioned packages predate the Control Rig and RigVM serialization CUE4Parse assumes for UE 5.4. Some static meshes write their render data the UE 5.3 way; turn on staticMeshUE53Layout in a copy of this plugin if meshes come out without geometry.",
+  "match": { "project": ["FortniteGame"], "versions": ["GAME_UE5_4"] },
+  "fixes": {
+    "customVersions": [
+      { "guid": "A7820CFB-20A74359-8C542C14-9623CF50", "version": 27 },
+      { "guid": "DC49959B-53C04DE7-9156EA88-5E7C5D39", "version": 6 }
+    ]
+  }
+}

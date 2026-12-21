@@ -1,0 +1,10 @@
+{
+  "id": "fortnite-1.7.2",
+  "name": "Fortnite 1.7.2 (UE 4.16)",
+  "description": "Static meshes leave out the 'LODs share static lighting' flag stock 4.16 writes after the bounds. Skeletal mesh sections announce custom version 9 but keep the pre-NewClothingSystem cloth fields.",
+  "match": { "project": ["FortniteGame"], "versions": ["GAME_UE4_16"] },
+  "fixes": {
+    "versionOptions": { "StaticMesh.HasLODsShareStaticLighting": false },
+    "legacyClothSections": true
+  }
+}

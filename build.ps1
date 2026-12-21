@@ -42,6 +42,7 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 Copy-Item (Join-Path $target "release\prism.exe") (Join-Path $out "Prism.exe") -Force
 # The bridge and the native libraries it loads (SkiaSharp, CUE4Parse natives) stay together.
 Get-ChildItem "$dist\bridge\*.dll" | Copy-Item -Destination $out -Force
+Copy-Item (Join-Path $root "plugins") (Join-Path $out "plugins") -Recurse -Force
 
 if ($PackagePlugin) {
     Write-Host "==> Packaging the Refraction plugin for UE $EngineVersion" -ForegroundColor Cyan

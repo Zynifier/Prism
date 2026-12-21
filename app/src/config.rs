@@ -39,6 +39,10 @@ pub struct Profile {
     pub main_key: String,
     pub dynamic_keys: Vec<DynamicKey>,
     pub last_opened: Option<i64>,
+    /// Game plugins (see `plugins.rs`) turned on for this profile beyond the ones that match it.
+    pub plugins_on: Vec<String>,
+    /// Game plugins turned off for this profile even though they match it.
+    pub plugins_off: Vec<String>,
 }
 
 impl Default for Profile {
@@ -52,6 +56,8 @@ impl Default for Profile {
             main_key: String::new(),
             dynamic_keys: Vec::new(),
             last_opened: None,
+            plugins_on: Vec::new(),
+            plugins_off: Vec::new(),
         }
     }
 }

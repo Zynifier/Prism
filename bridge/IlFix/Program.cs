@@ -82,13 +82,13 @@ static MethodDefinition? FindSlot(MethodDefinition method)
     return current;
 }
 
-// Some UE 5.4 based games (Fortnite 27.x among them) write static mesh render data the
+// Some UE 5.4 based games write static mesh render data the
 // UE 5.3 way in two places: the distance field bounds and mip vectors are doubles, and the
 // render data does not end with strip flags. CUE4Parse picks both by engine version, so
 // for these games it reads past the data and the mesh has no geometry. This adds
 //   [ThreadStatic] public static bool PrismUE53MeshLayout;
 // to FSparseDistanceFieldMip and makes those version checks see a UE 5.3 game while the
-// switch is on, so the bridge can retry a mesh with the other layout. Off, nothing changes.
+// switch is on, so a game plugin can pick that layout (fixes.staticMeshUE53Layout). Off, nothing changes.
 static int AddDistanceFieldSwitch(ModuleDefinition module)
 {
     var mip = module.GetType("CUE4Parse.UE4.Assets.Exports.StaticMesh.FSparseDistanceFieldMip");
@@ -199,10 +199,10 @@ static int AlignInstanceDataToBulkSize(ModuleDefinition module)
     return 1;
 }
 
-// Some UE4 games (Fortnite 1.7.2) write skeletal mesh custom version 9 but still serialize the
+// Some UE4 games write skeletal mesh custom version 9 but still serialize the
 // section's cloth data the pre-8 way (a submesh index instead of FClothingSectionData). The
 // section reader compares the custom version with NewClothingSystemAdded (8); a thread-static
-// switch makes that comparison pick the older layout, and the bridge retries meshes with it.
+// switch makes that comparison pick the older layout; a game plugin turns it on (fixes.legacyClothSections).
 static int AddLegacyClothSectionSwitch(ModuleDefinition module)
 {
     var section = module.GetType("CUE4Parse.UE4.Assets.Exports.SkeletalMesh.FSkelMeshSection");

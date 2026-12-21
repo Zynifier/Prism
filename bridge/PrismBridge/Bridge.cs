@@ -156,6 +156,7 @@ public static unsafe partial class Bridge
                     SkipReferencedTextures = true,
                 };
                 RegisterEditorReaders();
+                ApplyGameFixes(cfg, provider.Versions);
 
                 var mappings = (string?)cfg["mappingsPath"];
                 if (!string.IsNullOrWhiteSpace(mappings))
@@ -204,7 +205,6 @@ public static unsafe partial class Bridge
                 provider.PostMount();
                 provider.LoadVirtualPaths();
                 _provider = provider;
-                ResetMeshLayout();
 
                 var summary = new JObject
                 {

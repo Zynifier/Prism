@@ -46,6 +46,48 @@ fn natives(bridge: &Bridge) -> &'static Result<Option<String>, String> {
     })
 }
 
+/// Mounts a profile's game: codecs, editor mappings, game plugins, the bridge, the file index
+/// and the mappings. Used by the app and by the headless modes alike.
+pub fn load_game(b: &Bridge, profile: &Profile, stage: &dyn Fn(&str)) -> Result<LoadedGame, String> {
+    let started = Instant::now();
+    stage("Preparing codecs");
+    let _ = natives(b);
+    stage("Preparing editor mappings");
+    let editor = prepare_editor_mappings(profile, stage);
+    let mut config: Value = serde_json::from_str(&profile.bridge_config()).unwrap_or_default();
+    if let Ok(Some(e)) = &editor {
+        config["editorMappingsPath"] = json!(e.merged_path.to_string_lossy());
+        config["editorCustomVersions"] =
+            json!(e.custom_versions.iter().map(|(guid, version)| json!({ "guid": guid, "version": version })).collect::<Vec<_>>());
+    }
+    let (plugins, plugin_errors) = crate::plugins::load_all();
+    let project = crate::plugins::project_from_game_dir(&profile.game_dir);
+    let (on, fixes) = crate::plugins::resolve(&plugins, profile, project.as_deref());
+    let plugin_summary = json!({
+        "on": on.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect::<Vec<_>>(),
+        "errors": plugin_errors,
+    });
+    config["fixes"] = fixes;
+    stage("Mounting containers");
+    let mut summary = b.load(&config.to_string())?;
+    summary["editorMappings"] = match &editor {
+        Ok(Some(e)) => json!({ "source": e.source.label(), "note": e.note }),
+        Ok(None) => Value::Null,
+        Err(e) => json!({ "error": e }),
+    };
+    summary["plugins"] = plugin_summary;
+    stage("Indexing files");
+    let listing = b.list_files()?;
+    let index = Arc::new(FileIndex::build(listing));
+    stage("Reading mappings");
+    let mappings = match profile.mappings_path.trim() {
+        "" => None,
+        path => Some(Arc::new(crate::usmap::Mappings::load(Path::new(path))?)),
+    };
+    let game = Arc::new(crate::game::GameContext::new(index.clone(), &summary, mappings));
+    Ok(LoadedGame { summary, index, game, seconds: started.elapsed().as_secs_f32() })
+}
+
 pub struct LoadedGame {
     pub summary: Value,
     pub index: Arc<FileIndex>,
@@ -103,36 +145,8 @@ impl Worker {
 
     pub fn load(&self, profile: Profile, generation: u64) {
         self.spawn(move |b, send| {
-            let started = Instant::now();
             let stage = |s: &str| send(Msg::LoadStage { generation, stage: s.to_string() });
-            stage("Preparing codecs");
-            let _ = natives(b);
-            stage("Preparing editor mappings");
-            let editor = prepare_editor_mappings(&profile, &stage);
-            let mut config: Value = serde_json::from_str(&profile.bridge_config()).unwrap_or_default();
-            if let Ok(Some(e)) = &editor {
-                config["editorMappingsPath"] = json!(e.merged_path.to_string_lossy());
-                config["editorCustomVersions"] =
-                    json!(e.custom_versions.iter().map(|(guid, version)| json!({ "guid": guid, "version": version })).collect::<Vec<_>>());
-            }
-            stage("Mounting containers");
-            let result = b.load(&config.to_string()).and_then(|mut summary| {
-                summary["editorMappings"] = match &editor {
-                    Ok(Some(e)) => json!({ "source": e.source.label(), "note": e.note }),
-                    Ok(None) => Value::Null,
-                    Err(e) => json!({ "error": e }),
-                };
-                stage("Indexing files");
-                let listing = b.list_files()?;
-                let index = Arc::new(FileIndex::build(listing));
-                stage("Reading mappings");
-                let mappings = match profile.mappings_path.trim() {
-                    "" => None,
-                    path => Some(Arc::new(crate::usmap::Mappings::load(Path::new(path))?)),
-                };
-                let game = Arc::new(crate::game::GameContext::new(index.clone(), &summary, mappings));
-                Ok(LoadedGame { summary, index, game, seconds: started.elapsed().as_secs_f32() })
-            });
+            let result = load_game(b, &profile, &stage);
             send(Msg::Loaded { generation, result });
         });
     }

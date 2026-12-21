@@ -10,7 +10,7 @@
 // and the code (FShaderResource, the last thing the shader writes; zlib-compressed when its
 // stored size differs from the uncompressed one).
 //
-// Layout notes (UE 4.16, Fortnite 1.7.2; later 4.x builds are tried with the variants below):
+// Layout notes (UE 4.16; later 4.x builds are tried with the variants below):
 //   FUniformExpressionSet: vectors, scalars, 2D textures, cube textures, parameter collections,
 //   four per-frame arrays; 4.17+ insert external textures, 4.20+ volume textures.
 //   Expression nodes are an FName type followed by their fields; constants carry a value-type

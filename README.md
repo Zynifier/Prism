@@ -146,6 +146,35 @@ The Home page shows which source was used.
   created.
 * **Engine version.** Refraction targets Unreal Engine 5.4.
 
+## Game plugins
+
+Prism's parser and importer treat every Unreal game the same way. When a game
+writes data in a way the files themselves don't reveal, the fix goes in a
+**game plugin**, a JSON file in a `plugins` folder, never in code:
+
+```json
+{
+  "id": "example-game-1.0",
+  "name": "Example Game 1.0",
+  "description": "Why this game needs these fixes.",
+  "match": { "project": ["ExampleGame"], "versions": ["GAME_UE4_16"] },
+  "fixes": { "versionOptions": { "StaticMesh.HasLODsShareStaticLighting": false } }
+}
+```
+
+* A plugin with `match` turns on by itself for profiles whose game project
+  (the folder above `Content/Paks`) and engine version it lists. A plugin
+  without one is used only by profiles that turn it on. A profile can turn any
+  plugin on or off (`plugins_on` / `plugins_off`).
+* `fixes` goes to the bridge when the game loads. The switches it knows are
+  listed in `bridge/PrismBridge/GameFixes.cs`: CUE4Parse version options,
+  custom versions for unversioned packages, map struct types, and the
+  alternative static and skeletal mesh layouts.
+* Plugins are read from the `plugins` folder shipped with Prism and from
+  `<data folder>/plugins`. A plugin there replaces a shipped one with the same id.
+
+The Home page lists the plugins the loaded profile uses.
+
 ## Prism features
 
 * **Files**: a folder tree, a virtualized list of every file in the mounted
@@ -242,6 +271,7 @@ bridge/       C# bridge over CUE4Parse (parsing and decoding only), compiled
               with NativeAOT into prism_bridge
   IlFix/      Patches CUE4Parse before AOT compilation (see below)
 refraction/   Refraction, the Unreal Editor plugin (C++)
+plugins/      Game plugins: per-game fixes as JSON (see Game plugins)
 tools/logo/   Generates the logo files in assets/logo
 assets/       Logo and icons
 build.ps1     Windows build

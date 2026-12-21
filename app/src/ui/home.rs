@@ -86,6 +86,15 @@ impl PrismApp {
                                 }
                                 _ => {}
                             }
+                            if let Some(on) = g.summary["plugins"]["on"].as_array().filter(|a| !a.is_empty()) {
+                                let names: Vec<&str> = on.iter().filter_map(|p| p["name"].as_str()).collect();
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(format!("{}", names.len())).size(16.0).strong().color(pal.text))
+                                        .on_hover_text(names.join("\n"));
+                                    ui.label(RichText::new("Game plugins").size(11.0).color(pal.text_dim));
+                                });
+                                ui.add_space(26.0);
+                            }
                             let missing = g.summary["requiredKeys"].as_array().map(|a| a.len()).unwrap_or(0);
                             if missing > 0 {
                                 ui.vertical(|ui| {
