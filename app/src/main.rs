@@ -9,6 +9,7 @@ mod companion;
 mod config;
 mod index;
 mod jobs;
+mod material;
 mod plugins;
 mod rpc;
 mod server;

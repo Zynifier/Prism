@@ -1,0 +1,126 @@
+//! Material graphs rebuilt from the shader maps a cooked UE4 material keeps inline.
+//!
+//! The bridge supplies only what needs CUE4Parse (`material_source`: the package bytes and name
+//! map, the static switch defaults, the instances that compiled other switch values and the
+//! referenced textures). Reading the shader maps, decompiling the pixel shader, building the
+//! expression graph and merging the switch permutations all happen here.
+
+pub mod dxbc;
+pub mod graph;
+pub mod legacy;
+pub mod merger;
+
+use serde_json::{Map, Value, json};
+
+use crate::bridge::Bridge;
+use crate::game::{frame_range, header_frame, parse_frame};
+
+/// The graph of a package's inline shader maps for a material named `friendly_name` (instances
+/// carry their root's name), with the platform and description of the map it came from. SM5
+/// first, as it carries the full material.
+pub fn decompile(bytes: &[u8], names: &[String], friendly_name: &str, log: &mut Vec<String>) -> Result<(Value, i32, String), String> {
+    let mut maps = legacy::read_all(bytes, names, friendly_name, log);
+    if maps.is_empty() {
+        return Err("no shader map could be read".into());
+    }
+    maps.sort_by_key(|m| (m.shader_platform != 0) as u8);
+    let mut failure = String::new();
+    for map in &maps {
+        let desc = &map.debug_description;
+        let translucent = ["BLEND_Translucent", "BLEND_Additive", "BLEND_Modulate", "BLEND_AlphaComposite"].iter().any(|b| desc.contains(b));
+        match dxbc::analyze_legacy(map, !translucent) {
+            Ok(wiring) => return Ok((graph::build(&map.set, wiring), map.shader_platform, desc.clone())),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
+fn names_of(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().map(|n| n.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()
+}
+
+/// Answers a `material_graph` request: asks the bridge for the material's source data, then
+/// decompiles it. The frame carries `graph`, `platform`, `description`, `textures`, `error` and
+/// `log` like the bridge's own answer did.
+pub fn material_graph(bridge: &Bridge, req: &Value) -> Result<Vec<u8>, String> {
+    let mut source_req = req.clone();
+    source_req["op"] = json!("material_source");
+    let frame = bridge.request(&source_req.to_string())?;
+    let (src, blob) = parse_frame(&frame).ok_or("bad material_source frame")?;
+    let header = answer(&src, blob);
+    Ok(header_frame(&header))
+}
+
+/// The `material_graph` header from a `material_source` frame.
+pub fn answer(src: &Value, blob: &[u8]) -> Value {
+    let started = std::time::Instant::now();
+    let mut log: Vec<String> = src["log"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default();
+    let name = src["name"].as_str().unwrap_or_default();
+    let mut out = Map::new();
+    let bytes = frame_range(src, blob, "bytes").unwrap_or_default();
+    match decompile(bytes, &names_of(&src["names"]), name, &mut log) {
+        Ok((own, platform, description)) => {
+            let graph = match src.get("switches") {
+                Some(sw) if sw.get("defaults").and_then(Value::as_object).is_some_and(|d| !d.is_empty()) => {
+                    with_switches(sw, blob, name, own, &mut log)
+                }
+                _ => own,
+            };
+            out.insert("graph".into(), graph);
+            out.insert("platform".into(), json!(platform));
+            out.insert("description".into(), json!(description));
+        }
+        Err(e) => {
+            out.insert("error".into(), json!(e));
+        }
+    }
+    out.insert("textures".into(), src.get("textures").cloned().unwrap_or_else(|| json!([])));
+    log.push(format!("decompiled in {} ms", started.elapsed().as_millis()));
+    out.insert("log".into(), json!(log.into_iter().take(20).collect::<Vec<_>>()));
+    Value::Object(out)
+}
+
+/// The material's own graph merged with the permutations its instances compiled.
+///
+/// `sw` is `{ defaults: {name: bool}, defaultInstances, groups: [{ switches, instances,
+/// candidates: [{ source, bytes: [offset, length], names }] }] }`, the groups being the switch
+/// value sets other than the defaults that some instance uses.
+fn with_switches(sw: &Value, blob: &[u8], name: &str, own: Value, log: &mut Vec<String>) -> Value {
+    let started = std::time::Instant::now();
+    let defaults: merger::Switches = sw["defaults"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false))).collect()).unwrap_or_default();
+    let mut perms = vec![merger::Permutation {
+        switches: defaults.clone(),
+        graph: own,
+        source: sw["source"].as_str().unwrap_or_default().to_string(),
+        instances: sw["defaultInstances"].as_u64().unwrap_or(0) as usize,
+    }];
+    let groups = sw["groups"].as_array().cloned().unwrap_or_default();
+    for group in &groups {
+        let switches: merger::Switches = group["switches"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false))).collect()).unwrap_or_default();
+        for c in group["candidates"].as_array().into_iter().flatten() {
+            let Some(bytes) = frame_range(c, blob, "bytes") else { continue };
+            if let Ok((graph, _, _)) = decompile(bytes, &names_of(&c["names"]), name, log) {
+                perms.push(merger::Permutation {
+                    switches,
+                    graph,
+                    source: c["source"].as_str().unwrap_or_default().to_string(),
+                    instances: group["instances"].as_u64().unwrap_or(0) as usize,
+                });
+                break;
+            }
+        }
+    }
+    let decompiled = started.elapsed().as_millis();
+    let differing = sw["differing"].as_u64().unwrap_or(groups.len() as u64) as usize;
+    if differing > perms.len() - 1 {
+        log.push(format!("{differing} switch permutation(s) in use, {} decompiled", perms.len() - 1));
+    }
+    let count = perms.len() - 1;
+    let merged = merger::merge(perms, &defaults);
+    log.push(format!(
+        "static switches: {count} permutation(s) decompiled in {decompiled} ms, merged in {} ms",
+        started.elapsed().as_millis() - decompiled
+    ));
+    merged
+}
