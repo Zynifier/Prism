@@ -56,7 +56,10 @@ enum Outputs {
 
 const CHANNELS: &[u8; 4] = b"rgba";
 
-/// Formats a float the way .NET's round-trip format does, as the editor's importer reads it.
+/// Formats a float the way .NET's round-trip format does, as the editor's importer reads it:
+/// the shortest digits that read back to the same float (an exact tie between two such digit
+/// strings goes to the even one), in scientific notation when the decimal exponent is 9 or
+/// more or below -4.
 pub fn fmt_f32(f: f32) -> String {
     if f.is_nan() {
         return "NaN".into();
@@ -64,15 +67,48 @@ pub fn fmt_f32(f: f32) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "∞".into() } else { "-∞".into() };
     }
-    let a = f.abs();
-    if a != 0.0 && !(1e-4..1e15).contains(&a) {
-        let s = format!("{f:e}"); // shortest digits, e.g. "1e-5", "-1.5e15"
-        let (mantissa, exp) = s.split_once('e').unwrap();
-        let exp: i32 = exp.parse().unwrap_or(0);
-        return format!("{mantissa}E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0".into() } else { "0".into() };
     }
-    let s = format!("{f}");
-    if s == "-0" { "-0".into() } else { s }
+    let (digits, exp) = shortest_digits(f.abs());
+    let sign = if f < 0.0 { "-" } else { "" };
+    if !(-4..9).contains(&exp) {
+        let mantissa = if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+        return format!("{sign}{mantissa}E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs());
+    }
+    let n = digits.len() as i32;
+    let body = if exp < 0 {
+        format!("0.{}{}", "0".repeat((-exp - 1) as usize), digits)
+    } else if exp + 1 >= n {
+        format!("{}{}", digits, "0".repeat((exp + 1 - n) as usize))
+    } else {
+        format!("{}.{}", &digits[..(exp + 1) as usize], &digits[(exp + 1) as usize..])
+    };
+    format!("{sign}{body}")
+}
+
+/// The shortest round-trip decimal digits of a positive float and the exponent of the first
+/// one. Rust rounds an exact tie up; .NET takes the even digit, so a tie ending in an odd digit
+/// is moved down when that still reads back to the same float.
+fn shortest_digits(a: f32) -> (String, i32) {
+    let s = format!("{a:e}");
+    let (m, e) = s.split_once('e').unwrap();
+    let exp: i32 = e.parse().unwrap_or(0);
+    let mut digits: String = m.chars().filter(|c| c.is_ascii_digit()).collect();
+    let last = digits.as_bytes()[digits.len() - 1] - b'0';
+    if digits.len() > 1 && last % 2 == 1 {
+        let mut down = digits.clone();
+        down.pop();
+        down.push((b'0' + last - 1) as char);
+        let parse = |d: &str| format!("{}.{}e{exp}", &d[..1], &d[1..]).parse::<f64>().unwrap_or(f64::NAN);
+        let exact = a as f64;
+        let (up_v, down_v) = (parse(&digits), parse(&down));
+        let tie = ((up_v - exact) - (exact - down_v)).abs() <= exact * 1e-15;
+        if tie && down_v as f32 == a {
+            digits = down;
+        }
+    }
+    (digits, exp)
 }
 
 fn pin_property(pin: &str) -> Option<&'static str> {
@@ -1533,5 +1569,20 @@ mod tests {
         assert_eq!(fmt_f32(-1.0), "-1");
         assert_eq!(fmt_f32(1e-5), "1E-05");
         assert_eq!(fmt_f32(6.2831855), "6.2831855");
+        assert_eq!(fmt_f32(0.000244140625), "0.00024414062");
+        assert_eq!(fmt_f32(1.1111111e12), "1.1111111E+12");
+        assert_eq!(fmt_f32(1e7), "10000000");
+        assert_eq!(fmt_f32(123456789.0), "123456790");
+        assert_eq!(fmt_f32(1e8), "100000000");
+        assert_eq!(fmt_f32(1e9), "1E+09");
+        assert_eq!(fmt_f32(1234567890.0), "1.234568E+09");
+        assert_eq!(fmt_f32(3.4028235e38), "3.4028235E+38");
+        assert_eq!(fmt_f32(1.5e-45), "1E-45");
+        assert_eq!(fmt_f32(1234567.0), "1234567");
+        assert_eq!(fmt_f32(0.0001), "0.0001");
+        assert_eq!(fmt_f32(-0.0), "-0");
+        assert_eq!(fmt_f32(100.0), "100");
+        assert_eq!(fmt_f32(0.1), "0.1");
+        assert_eq!(fmt_f32(-12.5), "-12.5");
     }
 }
