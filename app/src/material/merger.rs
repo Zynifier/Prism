@@ -188,6 +188,7 @@ impl<'a> Merger<'a> {
             "pins": pins_out,
             "tangentSpaceNormal": first.get("tangentSpaceNormal").cloned().unwrap_or(json!(false)),
             "shader": first.get("shader").cloned().unwrap_or(Value::Null),
+            "vertexFactories": first.get("vertexFactories").cloned().unwrap_or(json!([])),
             "notes": notes,
             "switches": used.into_iter().collect::<Vec<_>>(),
             "permutations": permutations,

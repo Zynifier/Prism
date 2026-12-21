@@ -70,6 +70,8 @@ pub struct Wiring {
     pub pins: Vec<(String, NodeId)>,
     pub shader_type: String,
     pub uses_gbuffer: bool,
+    /// Vertex factories the cooked map has shaders for: the meshes the material really rendered on.
+    pub vertex_factories: Vec<String>,
 }
 
 impl Wiring {
@@ -125,6 +127,10 @@ pub fn analyze_legacy(map: &ShaderMap, uses_gbuffer: bool) -> Result<Wiring, Str
         match analyze_shader(shader, &resource.code, &map.set, uses_gbuffer) {
             Ok(mut wiring) => {
                 wiring.shader_type = shader.type_name.clone();
+                let mut vfs: Vec<String> = map.shaders.iter().map(|s| s.vertex_factory.clone()).filter(|v| !v.is_empty()).collect();
+                vfs.sort();
+                vfs.dedup();
+                wiring.vertex_factories = vfs;
                 return Ok(wiring);
             }
             Err(e) => last_error = e,

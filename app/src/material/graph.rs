@@ -248,6 +248,7 @@ impl GraphBuilder<'_> {
             "pins": pins,
             "tangentSpaceNormal": tangent_space,
             "shader": self.w.shader_type,
+            "vertexFactories": self.w.vertex_factories,
             "notes": notes,
         })
     }
@@ -657,7 +658,14 @@ impl GraphBuilder<'_> {
             "round_pi" => op1!("Ceil", "Input"),
             "round_z" => op1!("Truncate", "Input"),
             "round_ne" => op1!("Round", "Input"),
-            "log" => op1!("Logarithm2", "X"),
+            "log" => {
+                // log2(0) is -inf, and the editor folds constant inputs into an "-inf" literal that
+                // shaders cannot parse: the smallest normal float gives the same results (exp2 of it is 0).
+                let x = a(self, 0);
+                let tiny = self.constant(&[f32::MIN_POSITIVE]);
+                let m = self.op("Max", &[("A", x), ("B", tiny)]);
+                return self.op("Logarithm2", &[("X", m)]);
+            }
             "exp" => {
                 let x = a(self, 0);
                 let two = self.constant(&[2.0]);
