@@ -81,6 +81,7 @@ public static unsafe partial class Bridge
                 "vertex_colors" => VertexColors(req),
                 "font_face" => FontFace(req),
                 "material_graph" => MaterialGraph(req),
+                "scan" => Scan(req),
                 _ => throw new ArgumentException($"Unknown op: {op}"),
             };
             return frame.Finish(outLength);
