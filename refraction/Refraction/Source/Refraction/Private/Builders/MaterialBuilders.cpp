@@ -387,6 +387,35 @@ namespace
 		return false;
 	}
 
+	/** Whether a cooked link (an expression input) names a node the cook stripped. */
+	bool HasStrippedLink(const FRJ& V)
+	{
+		if (V.IsObject())
+		{
+			if (V.Has(TEXT("ExpressionName")) && V.Get(TEXT("Expression")).IsNull())
+			{
+				const FString Name = V.GetString(TEXT("ExpressionName"));
+				if (!Name.IsEmpty() && Name != TEXT("None")) return true;
+			}
+			for (int32 I = 0; I < V.Num(); ++I) if (HasStrippedLink(V[I])) return true;
+		}
+		else if (V.IsArray())
+		{
+			for (int32 I = 0; I < V.Num(); ++I) if (HasStrippedLink(V[I])) return true;
+		}
+		return false;
+	}
+
+	/** An older cook kept some nodes, but they read from nodes it stripped: the kept graph cannot compile. */
+	bool KeptGraphIsPartial(FBuildContext& Ctx, const FMaterialExpressionCollection& Collection)
+	{
+		for (const FExportSlot& S : Ctx.Package.Slots)
+		{
+			if (S.Object && Collection.Expressions.Contains(Cast<UMaterialExpression>(S.Object)) && HasStrippedLink(S.Json.Get(TEXT("Properties")))) return true;
+		}
+		return false;
+	}
+
 	/** Wires what an older cook kept of a graph into the output; returns how many nodes feed it. */
 	int32 WireKeptNodes(UMaterial* Material, FMaterialExpressionCollection& Collection)
 	{
@@ -913,10 +942,28 @@ namespace
 				const FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P);
 				bAnyOutput = In && In->Expression;
 			}
-			if (bRebuild && bDecompile && !bAnyOutput && !Ctx.Json().Get(TEXT("CachedExpressionData"))
+			const bool bPartial = bAnyOutput && KeptGraphIsPartial(Ctx, Collection);
+			// The shaders replace the outputs of a partial graph; kept outputs come back if that fails.
+			TArray<TPair<FExpressionInput*, FExpressionInput>> KeptOutputs;
+			if (bPartial)
+			{
+				for (int32 P = 0; P < MP_MAX; ++P)
+				{
+					if (FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P); In && In->Expression)
+					{
+						KeptOutputs.Emplace(In, *In);
+						In->Expression = nullptr;
+					}
+				}
+			}
+			if (bRebuild && bDecompile && (!bAnyOutput || bPartial) && !Ctx.Json().Get(TEXT("CachedExpressionData"))
 				&& BuildDecompiledGraph(Ctx, Material, Collection) > 0)
 			{
 				// Rebuilt from the shaders.
+			}
+			else if (bPartial)
+			{
+				for (TPair<FExpressionInput*, FExpressionInput>& K : KeptOutputs) *K.Key = K.Value;
 			}
 			else if (Collection.Expressions.Num() == 0 && bRebuild)
 			{
