@@ -24,6 +24,7 @@
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialExpressionGetMaterialAttributes.h"
+#include "Materials/MaterialExpressionMakeMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionReroute.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
@@ -365,17 +366,30 @@ namespace
 		}
 	}
 
+	/** The input of an output pin the material reads: with material attributes on, only that one counts, and otherwise all but that one. */
+	FExpressionInput* ActiveInput(UMaterial* Material, int32 Property)
+	{
+		if ((Property == MP_MaterialAttributes) != (bool)Material->bUseMaterialAttributes) return nullptr;
+		return Material->GetExpressionInputForProperty((EMaterialProperty)Property);
+	}
+
+	bool HasActiveOutput(UMaterial* Material)
+	{
+		for (int32 P = 0; P < MP_MAX; ++P)
+		{
+			const FExpressionInput* In = ActiveInput(Material, P);
+			if (In && In->Expression) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Older cooks keep a material's parameter and texture nodes but strip the rest, so its
 	 * outputs name nodes that are gone. True when no output is connected but one was.
 	 */
 	bool LostOutputs(FBuildContext& Ctx, UMaterial* Material)
 	{
-		for (int32 P = 0; P < MP_MAX; ++P)
-		{
-			const FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P);
-			if (In && In->Expression) return false;
-		}
+		if (HasActiveOutput(Material)) return false;
 		const FRJ Props = Ctx.Json().Get(TEXT("Properties"));
 		for (int32 I = 0; I < Props.Num(); ++I)
 		{
@@ -771,19 +785,39 @@ namespace
 			}
 		}
 
+		// A material that takes material attributes ignores its separate inputs: the pins go
+		// through a Make Material Attributes node, whose inputs carry the pins' names.
+		UMaterialExpressionMakeMaterialAttributes* Attributes = nullptr;
+		if (Material->bUseMaterialAttributes)
+		{
+			Attributes = NewObject<UMaterialExpressionMakeMaterialAttributes>(Material, NAME_None, RF_Transactional);
+			Attributes->Material = Material;
+			Collection.AddExpression(Attributes);
+		}
+		auto PinInput = [&](const FString& Pin, EMaterialProperty Property) -> FExpressionInput*
+		{
+			if (Property == MP_MAX) return nullptr;
+			if (!Attributes) return Material->GetExpressionInputForProperty(Property);
+			if (Property >= MP_CustomizedUVs0 && Property <= MP_CustomizedUVs7) return &Attributes->CustomizedUVs[Property - MP_CustomizedUVs0];
+			FStructProperty* Input = FindFProperty<FStructProperty>(Attributes->GetClass(), *Pin);
+			return Input ? Input->ContainerPtrToValuePtr<FExpressionInput>(Attributes) : nullptr;
+		};
+
 		int32 Connected = 0;
 		for (int32 P = 0; P < Pins.Num(); ++P)
 		{
 			const EMaterialProperty Property = PinProperty(Pins.KeyAt(P));
 			const FRJ Link = Pins[P];
 			const int32 From = (int32)Link[0].AsInt(-1);
-			FExpressionInput* In = Property == MP_MAX ? nullptr : Material->GetExpressionInputForProperty(Property);
+			FExpressionInput* In = PinInput(Pins.KeyAt(P), Property);
 			if (!In || !Made.IsValidIndex(From) || !Made[From]) continue;
 			Wire(*In, Made[From], Link);
 			if (Property >= MP_CustomizedUVs0 && Property <= MP_CustomizedUVs7)
 				Material->NumCustomizedUVs = FMath::Max(Material->NumCustomizedUVs, int32(Property - MP_CustomizedUVs0) + 1);
 			++Connected;
 		}
+		if (Attributes && Connected > 0) Material->GetEditorOnlyData()->MaterialAttributes.Connect(0, Attributes);
+		else if (Attributes) Collection.RemoveExpression(Attributes);
 		Material->bTangentSpaceNormal = Graph.GetBool(TEXT("tangentSpaceNormal"), true);
 
 		FString Notes;
@@ -962,12 +996,7 @@ namespace
 			FixGraph(Ctx, Material, Material->GetEditorOnlyData(), Collection);
 			const bool bRebuild = Ctx.Settings().Section(TEXT("materials")).GetBool(TEXT("rebuild_parameter_graph"), true);
 			const bool bDecompile = Ctx.Settings().Section(TEXT("materials")).GetBool(TEXT("decompile_shaders"), true);
-			bool bAnyOutput = false;
-			for (int32 P = 0; P < MP_MAX && !bAnyOutput; ++P)
-			{
-				const FExpressionInput* In = Material->GetExpressionInputForProperty((EMaterialProperty)P);
-				bAnyOutput = In && In->Expression;
-			}
+			const bool bAnyOutput = HasActiveOutput(Material);
 			const bool bPartial = bAnyOutput && KeptGraphIsPartial(Ctx, Collection);
 			// The shaders replace the outputs of a partial graph; kept outputs come back if that fails.
 			TArray<TPair<FExpressionInput*, FExpressionInput>> KeptOutputs;
@@ -1007,6 +1036,8 @@ namespace
 			// Kept samples too: a texture whose settings differ from the cook's needs its sampler to match.
 			for (UMaterialExpression* X : Collection.Expressions)
 				if (UMaterialExpressionTextureBase* T = Cast<UMaterialExpressionTextureBase>(X); T && T->Texture) T->AutoSetSampleType();
+			if (!HasActiveOutput(Material))
+				Ctx.Warn(FString::Printf(TEXT("%s: nothing feeds its %s"), *Material->GetName(), Material->bUseMaterialAttributes ? TEXT("material attributes") : TEXT("outputs")));
 			PlaceResultNode(Material, Collection);
 			Material->UpdateCachedExpressionData();
 		}
