@@ -239,15 +239,17 @@ fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedG
 }
 
 /// A graph as what each pin computes, with node order and layout left out: every pin's subtree
-/// as one structural string, plus the node count and the notes.
+/// as one structural hash, plus the node count and the notes. Hashes, not strings: a subtree
+/// string repeats every shared node at each use, which grows exponentially on large graphs.
 fn canonical(graph: &Value) -> Value {
+    use std::hash::{Hash, Hasher};
     let Some(nodes) = graph["nodes"].as_array() else { return graph.clone() };
-    fn key(nodes: &[Value], n: usize, memo: &mut Vec<Option<String>>, depth: usize) -> String {
-        if let Some(k) = &memo[n] {
-            return k.clone();
+    fn key(nodes: &[Value], n: usize, memo: &mut Vec<Option<u64>>, depth: usize) -> u64 {
+        if let Some(k) = memo[n] {
+            return k;
         }
         let mut node = nodes[n].clone();
-        let mut inputs = Vec::new();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
         if let Some(obj) = node.as_object_mut() {
             obj.remove("pos");
             if let Some(Value::Object(ins)) = obj.remove("in") {
@@ -256,21 +258,22 @@ fn canonical(graph: &Value) -> Value {
                 for name in names {
                     let l = &ins[&name];
                     let target = l[0].as_u64().unwrap_or(0) as usize;
-                    let sub = if target < nodes.len() && depth < 512 { key(nodes, target, memo, depth + 1) } else { "?".into() };
-                    inputs.push(format!("{name}:{sub}#{}#{}", l[1], l[2]));
+                    let sub = if target < nodes.len() && depth < 512 { key(nodes, target, memo, depth + 1) } else { 0 };
+                    (name.as_str(), sub, l[1].to_string(), l[2].to_string()).hash(&mut h);
                 }
             }
         }
-        let k = format!("({node}{{{}}})", inputs.join(","));
-        memo[n] = Some(k.clone());
+        node.to_string().hash(&mut h);
+        let k = h.finish();
+        memo[n] = Some(k);
         k
     }
     let mut memo = vec![None; nodes.len()];
     let mut out = serde_json::Map::new();
     for (pin, l) in graph["pins"].as_object().into_iter().flatten() {
         let target = l[0].as_u64().unwrap_or(0) as usize;
-        let k = if target < nodes.len() { key(nodes, target, &mut memo, 0) } else { "?".into() };
-        out.insert(pin.clone(), json!(format!("{k}#{}#{}", l[1], l[2])));
+        let k = if target < nodes.len() { key(nodes, target, &mut memo, 0) } else { 0 };
+        out.insert(pin.clone(), json!(format!("{k:016x}#{}#{}", l[1], l[2])));
     }
     json!({ "pins": out, "nodes": nodes.len(), "notes": graph["notes"], "switches": graph["switches"], "tangentSpaceNormal": graph["tangentSpaceNormal"] })
 }
@@ -340,11 +343,39 @@ fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Op
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use super::{canonical, normalize};
+    use serde_json::json;
 
     #[test]
     fn groups_messages() {
         assert_eq!(normalize("SK_Pistol_1 has no readable geometry (0 LOD model(s))"), "<asset> has no readable geometry (# LOD model(s))");
         assert_eq!(normalize("Invalid bool value (1065353216)"), "Invalid bool value (#)");
+    }
+
+    #[test]
+    fn canonical_ignores_order_and_handles_shared_nodes() {
+        // 64 Add nodes, each using the previous one twice: a subtree string would be 2^64 long.
+        let mut nodes = vec![json!({ "class": "Constant", "props": { "R": "1" }, "pos": [0, 0] })];
+        for i in 0..64 {
+            nodes.push(json!({ "class": "Add", "in": { "A": [i, 0, ""], "B": [i, 0, ""] }, "pos": [i, 0] }));
+        }
+        let a = json!({ "nodes": nodes, "pins": { "BaseColor": [64, 0, ""] } });
+        // Same graph with the node list reversed and the links remapped.
+        let n = nodes.len();
+        let remap = |i: usize| n - 1 - i;
+        let mut rev: Vec<_> = nodes.iter().rev().cloned().collect();
+        for node in rev.iter_mut() {
+            if let Some(ins) = node["in"].as_object_mut() {
+                for l in ins.values_mut() {
+                    l[0] = json!(remap(l[0].as_u64().unwrap() as usize));
+                }
+            }
+            node["pos"] = json!([9, 9]);
+        }
+        let b = json!({ "nodes": rev, "pins": { "BaseColor": [remap(64), 0, ""] } });
+        assert_eq!(canonical(&a), canonical(&b));
+        let mut c = b.clone();
+        c["nodes"][n - 1]["props"]["R"] = json!("2");
+        assert_ne!(canonical(&a), canonical(&c));
     }
 }
