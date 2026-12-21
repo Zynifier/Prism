@@ -71,10 +71,23 @@ impl GameContext {
     /// `summary` is the bridge's load summary (`projectName`, `virtualPaths`).
     pub fn new(index: Arc<FileIndex>, summary: &Value, mappings: Option<Arc<Mappings>>) -> Self {
         let project = summary["projectName"].as_str().unwrap_or("").to_string();
-        let virtual_paths = summary["virtualPaths"]
+        let mut virtual_paths: HashMap<String, String> = summary["virtualPaths"]
             .as_object()
             .map(|m| m.iter().filter_map(|(k, v)| Some((k.to_ascii_lowercase(), v.as_str()?.to_string()))).collect())
             .unwrap_or_default();
+        // Every plugin that ships content mounts at its own name ("/<Plugin>/..."), wherever the
+        // plugin sits under a Plugins folder. Read from the containers themselves, so plugins
+        // the game's own virtual path list leaves out still resolve.
+        for dir in &index.dirs {
+            if !eq(&dir.name, "Content") {
+                continue;
+            }
+            let Some(plugin_dir) = dir.parent.map(|p| &index.dirs[p as usize]) else { continue };
+            let under_plugins = plugin_dir.path.split('/').rev().skip(1).any(|part| eq(part, "Plugins"));
+            if under_plugins && !plugin_dir.name.is_empty() {
+                virtual_paths.entry(plugin_dir.name.to_ascii_lowercase()).or_insert_with(|| plugin_dir.path.clone());
+            }
+        }
         let (types_lower, enums_lower) = match &mappings {
             Some(m) => (
                 m.schemas.keys().map(|k| (k.to_ascii_lowercase(), k.clone())).collect(),
@@ -114,8 +127,6 @@ impl GameContext {
             path.clone()
         } else if let Some(mount) = self.virtual_paths.get(&root.to_ascii_lowercase()) {
             format!("{mount}/Content/{tree}")
-        } else if eq(&self.project, "FortniteGame") {
-            format!("{}/Plugins/GameFeatures/{root}/Content/{tree}", self.project)
         } else {
             path.clone()
         }
@@ -329,7 +340,8 @@ mod tests {
     fn game() -> GameContext {
         let listing = "FortniteGame/Content/A.uasset\t1\nFortniteGame/Content/B.uasset\t2\nFortniteGame/Content/C.umap\t3\n\
                        FortniteGame/Content/Sub/D.uasset\t4\nFortniteGame/Content/Sub/D.o.uasset\t4\n\
-                       FortniteGame/Plugins/X/Content/E.uasset\t5\nEngine/Content/F.uasset\t6\n";
+                       FortniteGame/Plugins/X/Content/E.uasset\t5\nEngine/Content/F.uasset\t6\n\
+                       FortniteGame/Plugins/GameFeatures/Y/Content/G.uasset\t7\n";
         let summary = json!({ "projectName": "FortniteGame", "virtualPaths": { "X": "FortniteGame/Plugins/X" } });
         GameContext::new(Arc::new(FileIndex::build(listing.into())), &summary, None)
     }
