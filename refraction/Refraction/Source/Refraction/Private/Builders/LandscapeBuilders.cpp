@@ -34,6 +34,30 @@ namespace
 		const uint8* At(int32 X, int32 Y) const { return Data.GetData() + ((int64)FMath::Clamp(Y, 0, Height - 1) * Width + FMath::Clamp(X, 0, Width - 1)) * 4; }
 	};
 
+	/** "Name[2]" -> "Name". */
+	FString PropertyBaseName(const FString& Name)
+	{
+		int32 Bracket;
+		return Name.FindChar('[', Bracket) ? Name.Left(Bracket) : Name;
+	}
+
+	/** Filters a cooked component's properties down to what the import does not work out itself. */
+	class FLandscapeComponentFilter : public FRefractionBuilder
+	{
+	public:
+		virtual bool SkipProperty(const FString& Name) const override
+		{
+			static const TSet<FString> Rebuilt = {
+				TEXT("SectionBaseX"), TEXT("SectionBaseY"), TEXT("ComponentSizeQuads"), TEXT("SubsectionSizeQuads"), TEXT("NumSubsections"),
+				TEXT("HeightmapTexture"), TEXT("HeightmapScaleBias"), TEXT("XYOffsetmapTexture"), TEXT("WeightmapScaleBias"),
+				TEXT("WeightmapSubsectionOffset"), TEXT("WeightmapTextures"), TEXT("WeightmapLayerAllocations"), TEXT("MaterialInstance"),
+				TEXT("MaterialInstances"), TEXT("GrassData"), TEXT("CollisionComponent"), TEXT("CachedLocalBox"), TEXT("AttachParent"),
+				TEXT("AttachChildren"), TEXT("RelativeLocation"), TEXT("BodyInstance"), TEXT("LODStreamingProxy"),
+			};
+			return Name.StartsWith(TEXT("Mobile")) || Rebuilt.Contains(PropertyBaseName(Name));
+		}
+	};
+
 	class FLandscapeProxyBuilder : public FRefractionBuilder
 	{
 	public:
@@ -224,6 +248,42 @@ namespace
 			}
 			Proxy->Import(Guid, Min.X, Min.Y, Max.X, Max.Y, Subsections, SubsectionQuads, HeightData, TEXT(""), LayerData, ELandscapeImportAlphamapType::Additive);
 
+			// The import fills the whole rectangle. Components the game does not have (deleted ones, or
+			// those another streaming proxy holds) would be flat slabs, so they go again.
+			ULandscapeInfo* LandscapeInfo = Proxy->GetLandscapeInfo();
+			const auto Collisions = Proxy->CollisionComponents; // copies: both lists shrink below
+			for (ULandscapeHeightfieldCollisionComponent* C : Collisions)
+			{
+				if (!C || Present.Contains(C->GetSectionBase())) continue;
+				if (LandscapeInfo) LandscapeInfo->UnregisterCollisionComponent(C);
+				Proxy->CollisionComponents.Remove(C);
+				C->DestroyComponent();
+			}
+			TMap<FIntPoint, ULandscapeComponent*> Rebuilt;
+			const auto Sections = Proxy->LandscapeComponents;
+			for (ULandscapeComponent* C : Sections)
+			{
+				if (!C) continue;
+				if (Present.Contains(C->GetSectionBase()))
+				{
+					Rebuilt.Add(C->GetSectionBase(), C);
+					continue;
+				}
+				if (LandscapeInfo) LandscapeInfo->UnregisterActorComponent(C);
+				Proxy->LandscapeComponents.Remove(C);
+				C->DestroyComponent();
+			}
+
+			// Everything else a cooked component carries: material overrides, LOD and lighting settings.
+			for (const FCooked& C : Components)
+			{
+				ULandscapeComponent* const* Component = Rebuilt.Find(C.Base);
+				if (!Component) continue;
+				FLandscapeComponentFilter Filter;
+				RefractionApplyStruct(Ctx.Session, &Ctx.Package, (*Component)->GetClass(), *Component, C.Props, *Component, &Filter, true);
+				if (C.Props.Has(TEXT("OverrideMaterial")) || C.Props.Has(TEXT("OverrideHoleMaterial"))) (*Component)->UpdateMaterialInstances();
+			}
+
 			// Cooked textures and material instances the old components used are now unreferenced.
 			for (const TPair<int32, FTexels>& T : Textures)
 			{
@@ -246,7 +306,7 @@ namespace
 
 			Ctx.Warn(FString::Printf(TEXT("landscape rebuilt from %d cooked component(s) (%dx%d vertices, %d layer(s))%s%s"),
 				Components.Num(), VertsX, VertsY, LayerData[FGuid()].Num(),
-				Missing > 0 ? *FString::Printf(TEXT("; %d hole(s) in the component grid were filled flat"), Missing) : TEXT(""),
+				Missing > 0 ? *FString::Printf(TEXT("; %d hole(s) in the component grid kept"), Missing) : TEXT(""),
 				Unread > 0 ? *FString::Printf(TEXT("; %d component(s) had no readable heightmap"), Unread) : TEXT("")));
 		}
 	};
