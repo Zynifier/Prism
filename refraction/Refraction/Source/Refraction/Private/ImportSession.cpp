@@ -798,7 +798,7 @@ void FImportSession::PostProgress(int32 Done, int32 Total, const FString& Curren
 
 void FImportSession::SaveAll()
 {
-	if (!Settings.bSaveOnImport || Settings.bKeepDirty || TouchedPackages.Num() == 0) return;
+	if ((!bForceSave && (!Settings.bSaveOnImport || Settings.bKeepDirty)) || TouchedPackages.Num() == 0) return;
 	// Written directly rather than through the editor's save: that one renders a thumbnail for
 	// every asset, which is slow and crashes on some imported widgets and textures.
 	for (UPackage* P : TouchedPackages)

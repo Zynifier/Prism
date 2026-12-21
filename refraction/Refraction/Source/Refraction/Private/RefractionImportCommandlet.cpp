@@ -55,6 +55,7 @@ int32 RefractionRunImport(const FString& Params)
 	FImportSession Session;
 	if (FParse::Param(*Params, TEXT("skipexisting"))) Session.OverwriteExistingOverride = false;
 	else if (FParse::Param(*Params, TEXT("overwrite"))) Session.OverwriteExistingOverride = true;
+	Session.bForceSave = true;
 	FString Error;
 	if (Depth < 0)
 	{

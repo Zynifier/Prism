@@ -197,6 +197,8 @@ public:
 	FImportReport Report;
 	/** When set, replaces the "overwrite existing" setting for this session (batch imports skip what is already there). */
 	TOptional<bool> OverwriteExistingOverride;
+	/** Save every touched package at the end, whatever the save settings say: a commandlet exits without saving dirty packages. */
+	bool bForceSave = false;
 
 	// ---- used by the applier and builders
 
