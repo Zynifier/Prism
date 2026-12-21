@@ -5,6 +5,8 @@
 #include "Materials/Material.h"
 #include "MaterialShared.h"
 #include "ShaderCompiler.h"
+#include "Interfaces/ITargetPlatform.h"
+#include "Interfaces/ITargetPlatformManagerModule.h"
 #include "UObject/UObjectIterator.h"
 DEFINE_LOG_CATEGORY_STATIC(LogRefractionImport, Log, All);
 
@@ -72,17 +74,53 @@ int32 RefractionRunImport(const FString& Params)
 		TArray<UMaterial*> Materials;
 		for (TObjectIterator<UMaterial> It; It; ++It)
 		{
-			if (It->GetOutermost()->GetName().StartsWith(TEXT("/Game/")) && !It->HasAnyFlags(RF_ClassDefaultObject)) Materials.Add(*It);
+			// The batch's own materials (all loaded ones when it imported nothing), not parents it only loaded.
+			if (It->GetOutermost()->GetName().StartsWith(TEXT("/Game/")) && !It->HasAnyFlags(RF_ClassDefaultObject)
+				&& (Session.TouchedPackages.IsEmpty() || Session.TouchedPackages.Contains(It->GetOutermost()))) Materials.Add(*It);
 		}
-		for (UMaterial* M : Materials) M->ForceRecompileForRendering();
-		if (GShaderCompilingManager) GShaderCompilingManager->FinishAllCompilation();
+		// A commandlet has no RHI to compile for, so compile the shaders a cook of the running
+		// platform would, and collect the material compiler's errors from the log.
+		struct FMaterialErrors : public FOutputDevice
+		{
+			// Package name -> the compiler's messages, from "Failed to compile Material ..." log lines.
+			TMap<FString, TArray<FString>> ByPackage;
+			virtual void Serialize(const TCHAR* V, ELogVerbosity::Type, const FName&) override
+			{
+				const FString Text(V);
+				if (!Text.Contains(TEXT("Failed to compile Material"))) return;
+				FString Package;
+				if (int32 At = Text.Find(TEXT("/Content/")); At != INDEX_NONE && Text.Find(TEXT(".uasset")) > At)
+					Package = TEXT("/Game/") + Text.Mid(At + 9, Text.Find(TEXT(".uasset")) - At - 9);
+				else if (int32 M = Text.Find(TEXT("Material /")); M != INDEX_NONE)
+					Text.Mid(M + 9).Split(TEXT("."), &Package, nullptr);
+				if (Package.IsEmpty()) return;
+				TArray<FString> Lines;
+				Text.ParseIntoArrayLines(Lines);
+				TArray<FString>& Errors = ByPackage.FindOrAdd(Package);
+				for (int32 L = 1; L < Lines.Num(); ++L)
+					if (Lines[L].Contains(TEXT("error")) || Lines[L].Contains(TEXT("(Node"))) Errors.AddUnique(Lines[L].TrimStartAndEnd().Left(300));
+			}
+		} Collector;
+		GLog->AddOutputDevice(&Collector);
+		const ITargetPlatform* Platform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
+		for (UMaterial* M : Materials) M->BeginCacheForCookedPlatformData(Platform);
+		for (bool bPending = true; bPending;)
+		{
+			bPending = false;
+			for (UMaterial* M : Materials) bPending |= !M->IsCachedCookedPlatformDataLoaded(Platform);
+			if (GShaderCompilingManager) GShaderCompilingManager->ProcessAsyncResults(false, true);
+			if (bPending) FPlatformProcess::Sleep(0.05f);
+		}
+		GLog->Flush();
+		GLog->RemoveOutputDevice(&Collector);
 		int32 Clean = 0;
 		for (UMaterial* M : Materials)
 		{
-			const FMaterialResource* Resource = M->GetMaterialResource(GMaxRHIFeatureLevel);
-			const TArray<FString> Errors = Resource ? Resource->GetCompileErrors() : TArray<FString>();
-			if (Errors.IsEmpty()) { ++Clean; continue; }
-			for (const FString& E : Errors) Session.Report.Warnings.Add(FString::Printf(TEXT("%s: compile error: %s"), *M->GetPathName(), *E));
+			M->ClearCachedCookedPlatformData(Platform);
+			const TArray<FString>* Errors = Collector.ByPackage.Find(M->GetOutermost()->GetName());
+			if (!Errors) { ++Clean; continue; }
+			if (Errors->IsEmpty()) Session.Report.Warnings.Add(FString::Printf(TEXT("%s: compile error: (no message)"), *M->GetPathName()));
+			for (const FString& E : *Errors) Session.Report.Warnings.Add(FString::Printf(TEXT("%s: compile error: %s"), *M->GetPathName(), *E));
 		}
 		UE_LOG(LogRefractionImport, Display, TEXT("Refraction: %d of %d material(s) compile"), Clean, Materials.Num());
 		Session.Report.Warnings.Add(FString::Printf(TEXT("verify: %d of %d material(s) compile"), Clean, Materials.Num()));
