@@ -847,7 +847,9 @@ impl GraphBuilder<'_> {
                 }
                 "PARTICLE_SUBUVS" => {
                     let v = self.shared_with("psubuv", |b| {
-                        b.custom("return float4(Parameters.Particle.SubUVCoords[0].xy, Parameters.Particle.SubUVCoords[1].xy);", 4, &[])
+                        // The expression, not Custom code: it is what turns the material's SubUV inputs on.
+                        let id = b.add_node("ParticleSubUVProperties", None, 2, Outputs::Plain);
+                        b.append(vec![Val::new(id, 0, "", 2), Val::new(id, 1, "", 2)])
                     });
                     return self.select(v, comps);
                 }
@@ -1333,7 +1335,8 @@ impl GraphBuilder<'_> {
 
     fn constant(&mut self, k: &[f32]) -> Val {
         let key = format!("k:{}", k.iter().map(|v| fmt_f32(*v)).collect::<Vec<_>>().join(","));
-        let f = |i: usize| fmt_f32(k[i]);
+        // Shader code has no literal for infinity (the translator prints "inf"): use the largest float.
+        let f = |i: usize| fmt_f32(k[i].clamp(-f32::MAX, f32::MAX));
         let made = self.shared_with(&key, |b| match k.len() {
             1 => b.node("Constant", Some(json!({ "R": f(0) })), 1, Outputs::Plain),
             2 => b.node("Constant2Vector", Some(json!({ "R": f(0), "G": f(1) })), 2, Outputs::Plain),
@@ -1379,10 +1382,30 @@ impl GraphBuilder<'_> {
         if parts.is_empty() {
             return self.constant(&[0.0]);
         }
+        // The editor sizes an operator's result from its inputs, which can be wider than the
+        // components this value carries: mask each part to its own width so the sum fits.
+        let parts: Vec<Val> = parts
+            .into_iter()
+            .map(|mut p| {
+                if p.mask.is_empty() && p.width < 4 && self.outputs.get(&p.node) != Some(&Outputs::Rgba5) {
+                    p.mask = String::from_utf8_lossy(&CHANNELS[..p.width.max(1) as usize]).into_owned();
+                }
+                p
+            })
+            .collect();
         let mut iter = parts.into_iter();
         let mut acc = iter.next().unwrap();
-        for p in iter {
-            let w = (acc.width + p.width).min(4);
+        for mut p in iter {
+            // A vector holds four components: a part past them is cut to the room that is left.
+            let room = 4 - acc.width;
+            if room <= 0 {
+                break;
+            }
+            if p.width > room {
+                p.mask = if p.mask.is_empty() { String::from_utf8_lossy(&CHANNELS[..room as usize]).into_owned() } else { p.mask.chars().take(room as usize).collect() };
+                p.width = room;
+            }
+            let w = acc.width + p.width;
             let id = self.add_node("AppendVector", None, w, Outputs::Plain);
             self.link(id, "A", acc);
             self.link(id, "B", p);
