@@ -143,6 +143,11 @@ namespace
 			Controller.OpenBracket(NSLOCTEXT("Refraction", "ImportAnim", "Refraction import"), false);
 			Controller.InitializeModel();
 			Controller.ResetModel(false);
+			// The model builds its FK rig once, from the skeleton the sequence had then. A sequence
+			// created before its skeleton was assigned (skeleton imported in the same session) has a
+			// rig without bones, and every bone track added to it is dropped: rebuild it on the skeleton.
+			Controller.NotifyPopulated();
+			Controller.UpdateWithSkeleton(Skeleton, false);
 			Controller.SetFrameRate(Rate, false);
 			// Frames are intervals between keys; a single pose becomes a one-frame hold.
 			const int32 OutKeys = bResample ? FMath::Max(2, FMath::RoundToInt(Length * Rate.AsDecimal()) + 1) : FMath::Max(2, Keys);
