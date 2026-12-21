@@ -274,6 +274,28 @@ namespace
 		}
 	}
 
+	/**
+	 * The timeline names among a class's properties (TimelineComponent members). Their tracks and
+	 * direction are members "<Timeline>_<Track>_<GUID>" and "<Timeline>__Direction_<GUID>" that a
+	 * timeline node makes; timelines are not rebuilt, so those are not variables.
+	 */
+	TArray<FString> TimelineNames(FBuildContext& Ctx, const TArray<FRJ>& Properties)
+	{
+		TArray<FString> Names;
+		for (const FRJ& P : Properties)
+			if (P.Get(TEXT("PropertyClass")).GetString(TEXT("ObjectName")).Contains(TEXT("'TimelineComponent'"))) Names.Add(P.GetString(TEXT("Name")));
+		return Names;
+	}
+
+	bool IsTimelineMember(const TArray<FString>& Timelines, const FString& Name)
+	{
+		if (Name.Len() < 34 || Name[Name.Len() - 33] != '_') return false;
+		for (int32 I = Name.Len() - 32; I < Name.Len(); ++I) if (!FChar::IsHexDigit(Name[I])) return false;
+		// Member names spell a timeline's spaces as underscores.
+		for (const FString& T : Timelines) if (Name.StartsWith(T.Replace(TEXT(" "), TEXT("_")) + TEXT("_"))) return true;
+		return false;
+	}
+
 	/** Function libraries derive from a class the editor will not offer as a blueprint parent. */
 	bool CanParentBlueprint(UClass* Parent)
 	{
@@ -429,6 +451,21 @@ namespace
 					if (S.Json.GetString(TEXT("FunctionFlags")).Contains(TEXT("FUNC_Event")) || RefractionGraphs::IsEventStub(S.Json)) Events.Add(FName(*RefractionGraphs::GraphName(BP, S.Name)));
 				}
 				ClearRebuiltGraphs(BP, Events);
+				// Variables an earlier import added that this one does not: anim compiler members and
+				// rebuilt graph state that older imports kept, or names the class no longer has.
+				// The graphs that used them were just cleared; this import adds back what it needs.
+				TSet<FString> Cooked;
+				const TArray<FRJ> Properties = PropertyList(Ctx, Ctx.Json());
+				const TArray<FString> Timelines = TimelineNames(Ctx, Properties);
+				for (const FRJ& P : Properties)
+				{
+					const FString Name = P.GetString(TEXT("Name"));
+					if (!(Cast<UAnimBlueprint>(BP) && RefractionAnim::IsCompiledMember(Name, P)) && !IsTimelineMember(Timelines, Name)) Cooked.Add(Name);
+				}
+				BP->NewVariables.RemoveAll([&Cooked](const FBPVariableDescription& V)
+				{
+					return !Cooked.Contains(V.VarName.ToString()) || V.Category.ToString() == TEXT("Rebuilt state");
+				});
 			}
 			const FRJ J = Ctx.Json();
 			const FRJ Settings = Ctx.Settings().Section(TEXT("blueprints"));
@@ -512,10 +549,12 @@ namespace
 			}
 
 			// Event dispatchers, then member variables.
-			for (const FRJ& P : PropertyList(Ctx, J))
+			const TArray<FRJ> ClassProperties = PropertyList(Ctx, J);
+			const TArray<FString> Timelines = TimelineNames(Ctx, ClassProperties);
+			for (const FRJ& P : ClassProperties)
 			{
 				const FString Name = P.GetString(TEXT("Name"));
-				if (Reserved.Contains(Name) || FindFProperty<FProperty>(BP->ParentClass, *Name)) continue;
+				if (Reserved.Contains(Name) || FindFProperty<FProperty>(BP->ParentClass, *Name) || IsTimelineMember(Timelines, Name)) continue;
 				// Anim graph nodes and their folded data are members the anim compiler adds.
 				if (Cast<UAnimBlueprint>(BP) && RefractionAnim::IsCompiledMember(Name, P)) continue;
 				if (P.GetString(TEXT("Type")) == TEXT("MulticastDelegateProperty") || P.GetString(TEXT("Type")) == TEXT("MulticastInlineDelegateProperty"))
