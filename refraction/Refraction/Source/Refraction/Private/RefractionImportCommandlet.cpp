@@ -118,6 +118,12 @@ int32 RefractionRunImport(const FString& Params)
 		{
 			M->ClearCachedCookedPlatformData(Platform);
 			const TArray<FString>* Errors = Collector.ByPackage.Find(M->GetOutermost()->GetName());
+			// Compiles, but renders black: the one input a material with attributes reads is empty.
+			if (M->bUseMaterialAttributes && !M->GetEditorOnlyData()->MaterialAttributes.Expression)
+			{
+				Session.Report.Warnings.Add(FString::Printf(TEXT("%s: uses material attributes but none are connected"), *M->GetPathName()));
+				if (!Errors) continue;
+			}
 			if (!Errors) { ++Clean; continue; }
 			if (Errors->IsEmpty()) Session.Report.Warnings.Add(FString::Printf(TEXT("%s: compile error: (no message)"), *M->GetPathName()));
 			for (const FString& E : *Errors) Session.Report.Warnings.Add(FString::Printf(TEXT("%s: compile error: %s"), *M->GetPathName(), *E));
