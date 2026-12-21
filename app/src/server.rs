@@ -419,6 +419,7 @@ fn answer(game: &GameContext, bridge: &Bridge, body: &str) -> Result<Vec<u8>, St
         "class" => game.class_chain(&req),
         "schema" => game.schema(&req),
         "resolve" => game.resolve(&req, |file| crate::export::package_refs_and_parents(game, bridge, file)),
+        "material_graph" => return crate::material::material_graph(bridge, &req),
         _ => return bridge.request(body).and_then(crate::companion::merge_frame),
     };
     Ok(crate::game::header_frame(&header))

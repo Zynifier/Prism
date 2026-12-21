@@ -3,7 +3,9 @@
 //! * `prism --scan --profile <name> [--filter <path prefix>] [--threads N] [--no-decode] [--out <dir>]`
 //!   reads every package of the game the way an import would (see the bridge's `scan`
 //!   request) and writes `scan.jsonl` (one line per package) and `scan-summary.txt` (failures
-//!   grouped by message, slowest packages) to the output folder.
+//!   grouped by message, slowest packages) to the output folder. Material graphs are decompiled
+//!   here (Rust) after the bridge's scan; `--compare-materials` also runs the bridge's own C#
+//!   decompiler and writes every graph that differs to `<out>/compare/`.
 //! * `prism --serve --profile <name>` loads the profile and runs the Refraction server until
 //!   stopped, so `UnrealEditor-Cmd -run=RefractionImport` can import without the app's window.
 
@@ -181,6 +183,7 @@ impl Totals {
 fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedGame) -> Result<(), String> {
     let filter = arg(args, "--filter").map(|f| f.to_ascii_lowercase());
     let decode = !args.iter().any(|a| a == "--no-decode");
+    let compare = args.iter().any(|a| a == "--compare-materials");
     let threads = arg(args, "--threads").and_then(|t| t.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let out = PathBuf::from(arg(args, "--out").unwrap_or_else(|| "prism-scan".into()));
@@ -212,6 +215,8 @@ fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedG
                     Ok(frame) => crate::game::parse_frame(&frame).map(|(h, _)| h).unwrap_or_else(|| json!({ "error": "bad frame" })),
                     Err(e) => json!({ "error": e }),
                 };
+                let mut header = header;
+                decode_materials(bridge, path, &mut header, compare.then_some(&out));
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 let mut line = header.clone();
                 line["path"] = json!(path);
@@ -231,6 +236,66 @@ fn run_scan(args: &[String], bridge: &Arc<Bridge>, loaded: &crate::jobs::LoadedG
     std::fs::write(out.join("scan-summary.txt"), &report).map_err(|e| e.to_string())?;
     println!("{report}");
     Ok(())
+}
+
+/// Runs the material decodes the bridge's scan deferred, in Rust, filling in their outcome. With
+/// `compare`, also asks the bridge's C# decompiler and records a mismatch as a failure.
+fn decode_materials(bridge: &Bridge, path: &str, header: &mut Value, compare: Option<&PathBuf>) {
+    let Some(decodes) = header.get_mut("decodes").and_then(Value::as_array_mut) else { return };
+    for d in decodes.iter_mut().filter(|d| d["deferred"].as_bool() == Some(true)) {
+        let export = d["export"].as_str().unwrap_or_default().to_string();
+        let req = json!({ "op": "material_graph", "path": path, "export": export });
+        let t = Instant::now();
+        let result = crate::material::material_graph(bridge, &req)
+            .and_then(|f| crate::game::parse_frame(&f).map(|(h, _)| h).ok_or_else(|| "bad frame".to_string()));
+        d["ms"] = json!(t.elapsed().as_secs_f64() * 1000.0);
+        let obj = d.as_object_mut().unwrap();
+        obj.remove("deferred");
+        let rust = match result {
+            Ok(h) => h,
+            Err(e) => {
+                obj.insert("ok".into(), json!(false));
+                obj.insert("error".into(), json!(e));
+                continue;
+            }
+        };
+        match rust["error"].as_str() {
+            Some(e) => {
+                obj.insert("ok".into(), json!(false));
+                obj.insert("error".into(), json!(e));
+            }
+            None => {
+                obj.insert("ok".into(), json!(true));
+            }
+        }
+        let Some(out) = compare else { continue };
+        let t = Instant::now();
+        let cs = bridge
+            .request(&req.to_string())
+            .ok()
+            .and_then(|f| crate::game::parse_frame(&f).map(|(h, _)| h))
+            .unwrap_or_else(|| json!({ "error": "C# request failed" }));
+        obj.insert("csMs".into(), json!(t.elapsed().as_secs_f64() * 1000.0));
+        let same = cs["graph"] == rust["graph"] && cs["error"].is_null() == rust["error"].is_null();
+        if !same {
+            obj.insert("ok".into(), json!(false));
+            let what = if cs["graph"].is_null() != rust["graph"].is_null() {
+                format!("Rust and C# disagree on success (C#: {}, Rust: {})", cs["error"].as_str().unwrap_or("ok"), rust["error"].as_str().unwrap_or("ok"))
+            } else {
+                format!(
+                    "graphs differ (C# {} nodes, Rust {} nodes)",
+                    cs["graph"]["nodes"].as_array().map_or(0, |a| a.len()),
+                    rust["graph"]["nodes"].as_array().map_or(0, |a| a.len())
+                )
+            };
+            obj.insert("error".into(), json!(what));
+            let dir = out.join("compare");
+            let _ = std::fs::create_dir_all(&dir);
+            let stem: String = format!("{path}.{export}").chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '_' { c } else { '_' }).collect();
+            let _ = std::fs::write(dir.join(format!("{stem}.cs.json")), serde_json::to_string_pretty(&cs).unwrap_or_default());
+            let _ = std::fs::write(dir.join(format!("{stem}.rs.json")), serde_json::to_string_pretty(&rust).unwrap_or_default());
+        }
+    }
 }
 
 #[cfg(test)]
