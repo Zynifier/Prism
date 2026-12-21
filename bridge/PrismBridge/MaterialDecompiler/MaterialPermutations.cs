@@ -223,6 +223,66 @@ public static class MaterialPermutations
         return merged;
     }
 
+    /// <summary>Candidate instance packages sent per switch set; the first that decompiles is used.</summary>
+    public const int CandidatesPerGroup = 2;
+
+    /// <summary>
+    /// The static switch data Prism merges permutations from: `{ defaults, source, defaultInstances,
+    /// differing, groups: [{ switches, instances, candidates: [{ source, bytes, names }] }] }`.
+    /// Null when the material has no switches. `write` stores bytes in the frame blob and returns
+    /// their offset.
+    /// </summary>
+    public static JObject? Sources(AbstractFileProvider provider, UObject material, Func<byte[], int> write, List<string> log)
+    {
+        var defaults = Defaults(material);
+        if (defaults.Count == 0) return null;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var groups = Instances(provider, material, defaults, log);
+        var gathered = clock.ElapsedMilliseconds;
+        var defaultInstances = 0;
+        var differing = 0;
+        var outGroups = new JArray();
+        foreach (var (switches, instances) in groups)
+        {
+            if (instances.Count == 0 || switches.All(kv => defaults.TryGetValue(kv.Key, out var d) && d == kv.Value))
+            {
+                defaultInstances += instances.Count;
+                continue;
+            }
+            differing++;
+            if (outGroups.Count >= MaxPermutations - 1) continue;
+            var candidates = new JArray();
+            // Only instances that override a static parameter carry their own shader map.
+            foreach (var mi in instances.Where(i => i.GetOrDefault("bHasStaticPermutationResource", false)))
+            {
+                if (mi.Owner?.Name is not { } path || PackageBytes(provider, path) is not { } pkg) continue;
+                candidates.Add(new JObject
+                {
+                    ["source"] = mi.GetPathName(),
+                    ["bytes"] = new JArray(write(pkg.Bytes), pkg.Bytes.Length),
+                    ["names"] = new JArray(pkg.Names.Select(n => (JToken)n)),
+                });
+                if (candidates.Count >= CandidatesPerGroup) break;
+            }
+            if (candidates.Count == 0) continue;
+            outGroups.Add(new JObject
+            {
+                ["switches"] = new JObject(switches.Select(kv => new JProperty(kv.Key, kv.Value))),
+                ["instances"] = instances.Count,
+                ["candidates"] = candidates,
+            });
+        }
+        log.Add($"static switches: {groups.Sum(g => g.Instances.Count)} instance(s) in {groups.Count} group(s) found in {gathered} ms, {outGroups.Count} package(s) read in {clock.ElapsedMilliseconds - gathered} ms");
+        return new JObject
+        {
+            ["defaults"] = new JObject(defaults.Select(kv => new JProperty(kv.Key, kv.Value))),
+            ["source"] = material.GetPathName(),
+            ["defaultInstances"] = defaultInstances,
+            ["differing"] = differing,
+            ["groups"] = outGroups,
+        };
+    }
+
     /// <summary>Package name ("/Game/X") to the packages that reference it, and to its main asset's class.</summary>
     private static (Dictionary<string, List<string>>?, Dictionary<string, string>?) Registry(AbstractFileProvider provider, List<string> log)
     {

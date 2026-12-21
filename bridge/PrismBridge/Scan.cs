@@ -2,7 +2,8 @@
 //
 // For each package it times the export list (the JSON Refraction builds properties from) and
 // collects every read failure CUE4Parse reports while reading it, then runs the decoder each
-// export's class needs (texture, mesh, animation, audio, ...) and records the outcome. Prism's
+// export's class needs (texture, mesh, animation, audio, ...) and records the outcome. Material
+// graphs are left to Prism, which decompiles them in Rust. Prism's
 // headless `--scan` mode sends this for every package of a game to find what doesn't import.
 using System.Diagnostics;
 using System.Text;
@@ -96,6 +97,13 @@ public static unsafe partial class Bridge
                 if (DecodeOpFor(obj) is not { } op) continue;
                 var one = new JObject { ["op"] = op, ["path"] = file.PathWithoutExtension, ["export"] = obj.Name };
                 var entry = new JObject { ["export"] = obj.Name, ["type"] = obj.ExportType, ["op"] = op };
+                if (op == "material_graph")
+                {
+                    // Decompiled by Prism (Rust), which asks for the material's source data itself.
+                    entry["deferred"] = true;
+                    decodes.Add(entry);
+                    continue;
+                }
                 watch.Restart();
                 try
                 {
@@ -108,8 +116,7 @@ public static unsafe partial class Bridge
                         "anim" => Animation(one),
                         "audio" => Audio(one),
                         "vector_field" => VectorField(one),
-                        "font_face" => FontFace(one),
-                        _ => MaterialGraph(one),
+                        _ => FontFace(one),
                     };
                     entry["ok"] = true;
                     entry["bytes"] = result.Length;

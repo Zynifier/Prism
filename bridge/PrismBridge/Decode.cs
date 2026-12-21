@@ -81,6 +81,7 @@ public static unsafe partial class Bridge
                 "vertex_colors" => VertexColors(req),
                 "font_face" => FontFace(req),
                 "material_graph" => MaterialGraph(req),
+                "material_source" => MaterialSource(req),
                 "scan" => Scan(req),
                 _ => throw new ArgumentException($"Unknown op: {op}"),
             };
@@ -900,6 +901,31 @@ public static unsafe partial class Bridge
         frame.Header["name"] = obj.Name;
         frame.Header["format"] = format?.ToLowerInvariant() ?? "";
         frame.Header["data"] = new JArray(frame.Write(data), data.Length);
+        return frame;
+    }
+
+    /// What Prism needs to rebuild a material's graph that only CUE4Parse can read: the package
+    /// bytes (.uasset and .uexp back to back, `bytes`) and name map, the referenced textures, and
+    /// with `switches` (default true) the static switch defaults and, for every other set of
+    /// switch values an instance uses, the packages of instances that compiled it.
+    private static Frame MaterialSource(JObject req)
+    {
+        var file = PackageFile(ReqPath(req));
+        var material = LoadExport<UObject>(req);
+        var log = new List<string>();
+        var frame = new Frame();
+        frame.Header["name"] = material.Name;
+        if (MaterialDecompiler.MaterialPermutations.PackageBytes(Provider, file.PathWithoutExtension) is not { } own)
+            throw new InvalidDataException($"{file.Path} is not a readable package.");
+        frame.Header["bytes"] = new JArray(frame.Write(own.Bytes), own.Bytes.Length);
+        frame.Header["names"] = new JArray(own.Names.Select(n => (JToken)n));
+        frame.Header["textures"] = new JArray(MaterialDecompiler.MaterialTextures.Referenced(material).Select(t => (JToken)t));
+        if (req.Value<bool?>("switches") ?? true)
+        {
+            try { frame.Header["switches"] = MaterialDecompiler.MaterialPermutations.Sources(Provider, material, b => frame.Write(b), log); }
+            catch (Exception e) { log.Add("static switches: " + e.Message); }
+        }
+        if (log.Count > 0) frame.Header["log"] = new JArray(log.Take(20).Select(l => (JToken)l));
         return frame;
     }
 
