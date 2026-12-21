@@ -631,6 +631,9 @@ namespace
 			const int32 Index = FBlueprintEditorUtils::FindNewVariableIndex(BP, FName(*Name));
 			if (Index == INDEX_NONE) return;
 			FBPVariableDescription& Var = BP->NewVariables[Index];
+			// Other Blueprints' nodes find the variable by this GUID: keep it the same on every import,
+			// so re-importing this Blueprint does not orphan the pins that already use it.
+			Var.VarGuid = FGuid::NewDeterministicGuid(BP->GetPathName() + TEXT(":") + Name);
 			Var.VarType = Pin;
 			Var.PropertyFlags = (Var.PropertyFlags & ~(CPF_Edit | CPF_DisableEditOnInstance | CPF_BlueprintReadOnly))
 				| ParseFlags(P.GetString(TEXT("PropertyFlags")), GPropertyFlags, UE_ARRAY_COUNT(GPropertyFlags));
@@ -651,6 +654,7 @@ namespace
 			Pin.PinCategory = UEdGraphSchema_K2::PC_MCDelegate;
 			if (FBlueprintEditorUtils::FindNewVariableIndex(BP, Name) != INDEX_NONE) return;
 			if (!FBlueprintEditorUtils::AddMemberVariable(BP, Name, Pin)) return;
+			BP->NewVariables.Last().VarGuid = FGuid::NewDeterministicGuid(BP->GetPathName() + TEXT(":") + Name.ToString());
 			UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(BP, Name, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
 			const UEdGraphSchema_K2* K2 = GetDefault<UEdGraphSchema_K2>();
 			K2->CreateDefaultNodesForGraph(*Graph);
