@@ -275,24 +275,28 @@ namespace
 	}
 
 	/**
-	 * The timeline names among a class's properties (TimelineComponent members). Their tracks and
-	 * direction are members "<Timeline>_<Track>_<GUID>" and "<Timeline>__Direction_<GUID>" that a
-	 * timeline node makes; timelines are not rebuilt, so those are not variables.
+	 * The timelines among a class's properties, as "<Timeline>_" member prefixes. A timeline node
+	 * makes members "<Timeline>_<Track>_<GUID>" and "<Timeline>__Direction_<GUID>"; timelines are
+	 * not rebuilt, so those are not variables. The direction member names each timeline, whether
+	 * or not its component is a member of this class.
 	 */
 	TArray<FString> TimelineNames(FBuildContext& Ctx, const TArray<FRJ>& Properties)
 	{
-		TArray<FString> Names;
+		TArray<FString> Prefixes;
 		for (const FRJ& P : Properties)
-			if (P.Get(TEXT("PropertyClass")).GetString(TEXT("ObjectName")).Contains(TEXT("'TimelineComponent'"))) Names.Add(P.GetString(TEXT("Name")));
-		return Names;
+		{
+			const FString Name = P.GetString(TEXT("Name"));
+			const int32 At = Name.Find(TEXT("__Direction_"), ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+			if (At > 0 && Name.Len() - At == 12 + 32) Prefixes.AddUnique(Name.Left(At + 1));
+		}
+		return Prefixes;
 	}
 
 	bool IsTimelineMember(const TArray<FString>& Timelines, const FString& Name)
 	{
 		if (Name.Len() < 34 || Name[Name.Len() - 33] != '_') return false;
 		for (int32 I = Name.Len() - 32; I < Name.Len(); ++I) if (!FChar::IsHexDigit(Name[I])) return false;
-		// Member names spell a timeline's spaces as underscores.
-		for (const FString& T : Timelines) if (Name.StartsWith(T.Replace(TEXT(" "), TEXT("_")) + TEXT("_"))) return true;
+		for (const FString& T : Timelines) if (Name.StartsWith(T)) return true;
 		return false;
 	}
 
