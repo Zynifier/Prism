@@ -625,7 +625,7 @@ impl GraphBuilder<'_> {
             "add" => op2!("Add"),
             "mul" => op2!("Multiply"),
             "div" => op2!("Divide"),
-            "mad" => {
+            "mad" | "imad" | "umad" => {
                 let x = a(self, 0);
                 let y = a(self, 1);
                 let z = a(self, 2);
@@ -688,6 +688,20 @@ impl GraphBuilder<'_> {
                 return self.custom("c != 0 ? a : b", w, &[("c", c), ("a", x), ("b", y)]);
             }
             "itof" | "utof" | "ftoi" | "ftou" => op1!("Truncate", "Input"),
+            // Integer instructions: the graph keeps integers as whole floats (see itof/ftoi above).
+            "iadd" => op2!("Add"),
+            "imul" | "umul" => op2!("Multiply"),
+            "imin" | "umin" => op2!("Min"),
+            "imax" | "umax" => op2!("Max"),
+            "udiv" => custom2!("floor(a / b)"),
+            "ilt" | "ult" => custom2!("a < b"),
+            "ige" | "uge" => custom2!("a >= b"),
+            "ieq" => custom2!("a == b"),
+            "ine" => custom2!("a != b"),
+            "ishl" => custom2!("a * exp2(b)"),
+            "ishr" | "ushr" => custom2!("floor(a / exp2(b))"),
+            "or" => custom2!("asfloat(asuint(a) | asuint(b))"),
+            "xor" => custom2!("asfloat(asuint(a) ^ asuint(b))"),
             "sincos" | "sin" => {
                 let x = a(self, 0);
                 return self.op_prop("Sine", Some(("Period", "6.283185")), &[("Input", x)]);
@@ -720,7 +734,14 @@ impl GraphBuilder<'_> {
             self.notes.push(format!("{} has no expression; a Custom expression computes it", n.op));
             let inputs: Vec<(String, Val)> = n.args.iter().enumerate().map(|(i, arg)| (names[i].clone(), self.arg(arg, &dest))).collect();
             let refs: Vec<(&str, Val)> = inputs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-            return self.custom(&format!("{}({})", n.op, names.join(", ")), w, &refs);
+            let code = match (n.op.as_str(), n.args.len()) {
+                // ubfe width, offset, value / bfi width, offset, insert, base
+                ("ubfe", 3) => "float((uint(c) >> uint(b)) & ((1u << uint(a)) - 1u))".to_string(),
+                ("bfi", 4) => "float(((uint(c) << uint(b)) & (((1u << uint(a)) - 1u) << uint(b))) | (uint(d) & ~(((1u << uint(a)) - 1u) << uint(b))))".to_string(),
+                ("ineg", 1) => "-a".to_string(),
+                _ => format!("{}({})", n.op, names.join(", ")),
+            };
+            return self.custom(&code, w, &refs);
         }
         self.notes.push(format!("{} {}: not recoverable, 0 used", n.op, n.detail));
         self.constant(&[0.0])
@@ -1343,7 +1364,8 @@ impl GraphBuilder<'_> {
         let width = width.clamp(1, 4);
         let ty = match width { 1 => "CMOT_Float1", 2 => "CMOT_Float2", 3 => "CMOT_Float3", _ => "CMOT_Float4" };
         let cast = if width == 1 { "float".to_string() } else { format!("float{width}") };
-        let full = if code.starts_with("return") { code.to_string() } else { format!("return ({cast})({code});") };
+        // Statements (ending in `;`) go in as they are; an expression is wrapped in a return.
+        let full = if code.trim_end().ends_with(';') { code.to_string() } else { format!("return ({cast})({code});") };
         let description: String = code.chars().take(40).collect();
         let id = self.add_node("Custom", Some(json!({ "Code": full, "OutputType": ty, "Description": description })), width, Outputs::Plain);
         self.nodes[id].insert("custom".into(), json!(inputs.iter().map(|i| i.0).collect::<Vec<_>>()));
