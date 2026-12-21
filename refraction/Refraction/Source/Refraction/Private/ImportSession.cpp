@@ -812,7 +812,8 @@ void FImportSession::SaveAll()
 		FSavePackageArgs Args;
 		Args.TopLevelFlags = RF_Standalone;
 		Args.SaveFlags = SAVE_NoError;
-		if (!UPackage::SavePackage(P, Asset, *File, Args)) Warn(FString::Printf(TEXT("%s: could not be saved"), *P->GetName()));
+		// A package that cannot be written is lost, so it counts as a failure, not a warning.
+		if (!UPackage::SavePackage(P, Asset, *File, Args)) Report.Failed.Add({ P->GetName(), TEXT("Could not be saved; see the Output Log") });
 	}
 }
 
