@@ -462,7 +462,61 @@ namespace
 		virtual void Finish(FBuildContext& Ctx) override
 		{
 			USkeleton* Skeleton = Cast<USkeleton>(Ctx.Object());
-			if (!Skeleton || Skeleton->GetVirtualBones().Num() == 0) return;
+			if (!Skeleton) return;
+			RegisterVirtualBones(Skeleton);
+			if (const FPrismFrame* Frame = Ctx.Payload(TEXT("skeleton")))
+			{
+				ApplyRetargetSources(Skeleton, *Frame);
+				ApplyCurveNames(Skeleton, *Frame);
+			}
+		}
+
+	private:
+		/** The named reference poses animations retarget from; poses are indexed by skeleton bone. */
+		static void ApplyRetargetSources(USkeleton* Skeleton, const FPrismFrame& Frame)
+		{
+			const FRJ Sources = Frame.Head().Get(TEXT("retargetSources"));
+			const TArray<FTransform>& RefPose = Skeleton->GetReferenceSkeleton().GetRefBonePose();
+			Skeleton->AnimRetargetSources.Reset();
+			for (int32 I = 0; I < Sources.Num(); ++I)
+			{
+				const TArrayView<const float> D = Frame.Typed<float>(Sources[I].Get(TEXT("data")));
+				FReferencePose Pose;
+				Pose.PoseName = FName(*Sources[I].GetString(TEXT("pose")));
+				// Bones the source does not cover keep the skeleton's own pose: the engine indexes every one.
+				Pose.ReferencePose = RefPose;
+				for (int32 B = 0; B < RefPose.Num() && (B + 1) * 10 <= D.Num(); ++B)
+				{
+					const float* V = &D[B * 10];
+					Pose.ReferencePose[B] = FTransform(FQuat(V[3], V[4], V[5], V[6]).GetNormalized(), FVector(V[0], V[1], V[2]), FVector(V[7], V[8], V[9]));
+				}
+				Skeleton->AnimRetargetSources.Add(FName(*Sources[I].GetString(TEXT("name"))), MoveTemp(Pose));
+			}
+		}
+
+		static void ApplyCurveNames(USkeleton* Skeleton, const FPrismFrame& Frame)
+		{
+			const FRJ Curves = Frame.Head().Get(TEXT("curves"));
+			for (int32 I = 0; I < Curves.Num(); ++I)
+			{
+				const FString Text = Curves[I].GetString(TEXT("name"));
+				if (Text.IsEmpty() || Text == TEXT("None")) continue;
+				const FName Name(*Text);
+				Skeleton->AddCurveMetaData(Name, false);
+				FCurveMetaData* Meta = Skeleton->GetCurveMetaData(Name);
+				if (!Meta) continue;
+				Meta->Type.bMaterial = Curves[I].GetBool(TEXT("material"));
+				Meta->Type.bMorphtarget = Curves[I].GetBool(TEXT("morph"));
+				if (const int32 MaxLod = (int32)Curves[I].GetInt(TEXT("maxLod"), 0xFF); MaxLod < 0xFF) Meta->MaxLOD = (uint8)MaxLod;
+				const FRJ Bones = Curves[I].Get(TEXT("bones"));
+				Meta->LinkedBones.Reset();
+				for (int32 B = 0; B < Bones.Num(); ++B) Meta->LinkedBones.Add(FBoneReference(FName(*Bones[B].AsString())));
+			}
+		}
+
+		static void RegisterVirtualBones(USkeleton* Skeleton)
+		{
+			if (Skeleton->GetVirtualBones().Num() == 0) return;
 			// Virtual bones were set as plain data; register them so they exist in the reference skeleton.
 			const TArray<FVirtualBone> Wanted = Skeleton->GetVirtualBones();
 			TArray<FName> Names;

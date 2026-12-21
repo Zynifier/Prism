@@ -583,7 +583,10 @@ public static unsafe partial class Bridge
         return frame;
     }
 
-    /// Reference skeleton of a USkeleton: { bones: [{ name, parent, t, r, s }] }.
+    /// Reference skeleton of a USkeleton and the data its class serializes itself:
+    /// { bones: [{ name, parent, t, r, s }],
+    ///   retargetSources: [{ name, pose, data }] with ten floats (t, r, s) per skeleton bone,
+    ///   curves: [{ name, material, morph, maxLod, bones }] }.
     private static Frame SkeletonBones(JObject req)
     {
         var skeleton = LoadExport<USkeleton>(req);
@@ -593,6 +596,46 @@ public static unsafe partial class Bridge
             frame.Header["bones"] = Bones(bones);
         else
             frame.Header["bones"] = new JArray();
+
+        var sources = new JArray();
+        foreach (var (name, source) in skeleton.AnimRetargetSources ?? [])
+        {
+            var pose = source.ReferencePose ?? [];
+            var data = new float[pose.Length * 10];
+            for (var i = 0; i < pose.Length; i++)
+            {
+                var (t, r, s) = (pose[i].Translation, pose[i].Rotation, pose[i].Scale3D);
+                float[] row = [t.X, t.Y, t.Z, r.X, r.Y, r.Z, r.W, s.X, s.Y, s.Z];
+                row.CopyTo(data, i * 10);
+            }
+            sources.Add(new JObject { ["name"] = name.Text, ["pose"] = source.PoseName.Text, ["data"] = Span(frame, data) });
+        }
+        frame.Header["retargetSources"] = sources;
+
+        // Curve names live in smart name containers before UE 5.3 (animation curves, track curves).
+        var curves = new JArray();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mapping in (skeleton.NameMappings ?? []).Values)
+        {
+            foreach (var (name, meta) in mapping.CurveMetaDataMap ?? [])
+            {
+                if (!seen.Add(name.Text)) continue;
+                curves.Add(new JObject
+                {
+                    ["name"] = name.Text,
+                    ["material"] = meta.Type.bMaterial,
+                    ["morph"] = meta.Type.bMorphtarget,
+                    ["maxLod"] = meta.MaxLOD,
+                    ["bones"] = new JArray((meta.LinkedBones ?? []).Select(b => (JToken)b.Text)),
+                });
+            }
+            foreach (var name in (mapping.GuidMap?.Keys.AsEnumerable() ?? []).Concat(mapping.UidMap?.Values.AsEnumerable() ?? []))
+                if (seen.Add(name.Text)) curves.Add(new JObject { ["name"] = name.Text });
+        }
+        // Packages older than the per-curve LOD read as 0 everywhere; that means no limit.
+        if (curves.All(c => ((int?)c["maxLod"] ?? 0) == 0))
+            foreach (var c in curves.OfType<JObject>()) c.Remove("maxLod");
+        frame.Header["curves"] = curves;
         return frame;
     }
 
