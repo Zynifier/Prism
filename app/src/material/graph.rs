@@ -65,7 +65,7 @@ pub fn fmt_f32(f: f32) -> String {
         return "NaN".into();
     }
     if f.is_infinite() {
-        return if f > 0.0 { "∞".into() } else { "-∞".into() };
+        return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
     }
     if f == 0.0 {
         return if f.is_sign_negative() { "-0".into() } else { "0".into() };
