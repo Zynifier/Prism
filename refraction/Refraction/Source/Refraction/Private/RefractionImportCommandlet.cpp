@@ -71,6 +71,7 @@ int32 RefractionRunImport(const FString& Params)
 	// -verifymaterials: compile every material the import made and report its errors.
 	if (FParse::Param(*Params, TEXT("verifymaterials")))
 	{
+		const bool bListAttributes = FParse::Param(*Params, TEXT("attributes"));
 		TArray<UMaterial*> Materials;
 		for (TObjectIterator<UMaterial> It; It; ++It)
 		{
@@ -119,6 +120,18 @@ int32 RefractionRunImport(const FString& Params)
 			M->ClearCachedCookedPlatformData(Platform);
 			const TArray<FString>* Errors = Collector.ByPackage.Find(M->GetOutermost()->GetName());
 			// Compiles, but renders black: the one input a material with attributes reads is empty.
+			// -attributes: which inputs feed a material's attributes, to compare with its decompiled pins.
+			if (bListAttributes && M->bUseMaterialAttributes)
+			{
+				FString Fed;
+				if (UMaterialExpression* X = M->GetEditorOnlyData()->MaterialAttributes.Expression)
+				{
+					for (int32 I = 0; FExpressionInput* In = X->GetInput(I); ++I)
+						if (In->IsConnected()) Fed += (Fed.IsEmpty() ? TEXT("") : TEXT(",")) + X->GetInputName(I).ToString();
+					Fed = X->GetClass()->GetName() + TEXT(": ") + Fed;
+				}
+				Session.Report.Warnings.Add(FString::Printf(TEXT("%s: attributes from %s"), *M->GetPathName(), Fed.IsEmpty() ? TEXT("nothing") : *Fed));
+			}
 			if (M->bUseMaterialAttributes && !M->GetEditorOnlyData()->MaterialAttributes.Expression)
 			{
 				Session.Report.Warnings.Add(FString::Printf(TEXT("%s: uses material attributes but none are connected"), *M->GetPathName()));
