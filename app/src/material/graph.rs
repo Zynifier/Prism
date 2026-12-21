@@ -506,6 +506,11 @@ impl GraphBuilder<'_> {
         if n.op == "input" {
             return n.detail.starts_with("TEXCOORD10") || n.detail.starts_with("TEXCOORD11");
         }
+        // A landscape's frame is read from its heightmap (an engine texture) and turned by the
+        // primitive's transform.
+        if self.w.landscape && n.source.is_none() && (n.op == "sample" || n.op == "cbrow") {
+            return true;
+        }
         if n.op == "imm" {
             return true;
         }
@@ -664,6 +669,12 @@ impl GraphBuilder<'_> {
             }
             "min" => op2!("Min"),
             "max" => op2!("Max"),
+            "dp4" if self.layer_weight(&n).is_some() => {
+                let layer = self.layer_weight(&n).unwrap();
+                return self.shared_with(&format!("layer:{layer}"), |b| {
+                    b.node("LandscapeLayerSample", Some(json!({ "ParameterName": layer })), 1, Outputs::Plain)
+                });
+            }
             "dp2" | "dp3" | "dp4" => {
                 let width = match n.op.as_str() { "dp2" => 2, "dp3" => 3, _ => 4 };
                 let x = d(self, 0, width);
@@ -791,6 +802,55 @@ impl GraphBuilder<'_> {
     }
 
     // -------------------------------------------------------------- leaves
+
+    /// The landscape layer a weight is read for: the engine compiles one as
+    /// dot(sample(Weightmap<N>), LayerMask_<Layer>), the mask picking the layer's channel.
+    fn layer_weight(&self, n: &Node) -> Option<String> {
+        let [a, b] = n.args.as_slice() else { return None };
+        let weightmap = |a: &Arg| match self.n(a.node).source {
+            Some(Source { kind: SourceKind::Texture, index, slot: 0 }) if self.n(a.node).op == "sample" => {
+                self.set.textures_2d.get(index as usize)?.parameter_name.as_deref()?.strip_prefix("Weightmap")?.parse::<u32>().ok()
+            }
+            _ => None,
+        };
+        let mask = |a: &Arg| match self.n(a.node).source {
+            Some(Source { kind: SourceKind::Vector, index, .. }) => {
+                self.set.vectors.get(index as usize)?.parameter_name.as_deref()?.strip_prefix("LayerMask_").map(String::from)
+            }
+            _ => None,
+        };
+        [(a, b), (b, a)].into_iter().find_map(|(w, m)| weightmap(w).and(mask(m)))
+    }
+
+    /// The landscape vertex factory's interpolants as the UV channels the engine gives landscape
+    /// materials: TEXCOORD0 is the layer position (channels 0, 1 and 2 are its xy, xz and yz),
+    /// TEXCOORD1.xy the weightmap UV (channel 3).
+    fn landscape_uvs(&mut self, slot: i32, comps: &[i32]) -> Option<Val> {
+        let channels: &[(i32, [i32; 2])] = match slot {
+            0 => &[(0, [0, 1]), (1, [0, 2]), (2, [1, 2])],
+            1 => &[(3, [0, 1])],
+            _ => return None,
+        };
+        let pick = |comps: &[i32]| {
+            channels.iter().find_map(|(channel, lanes)| {
+                let at: Option<Vec<i32>> = comps.iter().map(|c| lanes.iter().position(|l| l == c).map(|p| p as i32)).collect();
+                at.map(|at| (*channel, at))
+            })
+        };
+        if let Some((channel, lanes)) = pick(comps) {
+            let uv = self.uv(channel);
+            return Some(self.select(uv, &lanes));
+        }
+        let parts: Option<Vec<Val>> = comps
+            .iter()
+            .map(|c| {
+                let (channel, lanes) = pick(&[*c])?;
+                let uv = self.uv(channel);
+                Some(self.select(uv, &lanes))
+            })
+            .collect();
+        Some(self.append(parts?))
+    }
 
     fn uv(&mut self, channel: i32) -> Val {
         self.shared_with(&format!("uv{channel}"), |b| b.node("TextureCoordinate", Some(json!({ "CoordinateIndex": channel.to_string() })), 2, Outputs::Plain))
@@ -961,6 +1021,11 @@ impl GraphBuilder<'_> {
         }
         if let Some(slot) = semantic.strip_prefix("TEXCOORD").and_then(|s| s.parse::<i32>().ok()) {
             match slot {
+                ..=3 if self.w.landscape => {
+                    if let Some(v) = self.landscape_uvs(slot, comps) {
+                        return v;
+                    }
+                }
                 ..=3 if !self.w.vertex_outputs.is_empty() => {
                     if let Some(v) = self.interpolated_uvs(slot, comps) {
                         return v;
@@ -1814,6 +1879,30 @@ mod tests {
         w.pins.push(("Base Color".into(), add));
         let text = super::build(&super::super::legacy::ExpressionSet::default(), w).to_string();
         assert!(text.contains("SVPositionToTranslatedWorld[0]") && text.contains("SVPositionToTranslatedWorld[1]"), "{text}");
+    }
+
+    #[test]
+    fn weightmap_reads_become_layer_samples() {
+        use super::super::dxbc::{Arg, Node, Source, SourceKind, Wiring};
+        use super::super::legacy::{Expr, ExpressionSet};
+        let arg = |node| Arg { node, ..Default::default() };
+        let named = |n: &str| Expr { parameter_name: Some(n.into()), ..Default::default() };
+        let set = ExpressionSet { textures_2d: vec![named("Weightmap0")], vectors: vec![named("LayerMask_Grass")], ..Default::default() };
+        let mut w = Wiring { landscape: true, ..Default::default() };
+        w.nodes.push(Node { op: "input".into(), detail: "TEXCOORD1 (v1)".into(), ..Default::default() });
+        w.nodes.push(Node { op: "sample".into(), args: vec![arg(0)], source: Some(Source { kind: SourceKind::Texture, index: 0, slot: 0 }), ..Default::default() });
+        w.nodes.push(Node { op: "cbrow".into(), source: Some(Source { kind: SourceKind::Vector, index: 0, slot: 0 }), ..Default::default() });
+        w.nodes.push(Node { op: "dp4".into(), args: vec![arg(1), arg(2)], ..Default::default() });
+        // The layer position's xz: UV channel 1.
+        w.nodes.push(Node { op: "input".into(), detail: "TEXCOORD0 (v0)".into(), ..Default::default() });
+        w.nodes.push(Node { op: "mov".into(), args: vec![Arg { node: 4, swizzle: "xz".into(), ..Default::default() }], lanes: Some(vec![0, 1]), ..Default::default() });
+        w.pins.push(("Metallic".into(), 3));
+        w.pins.push(("Emissive Color".into(), 5));
+        let g = super::build(&set, w);
+        let nodes = g["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2, "{g}");
+        assert!(nodes.iter().any(|n| n["class"] == "LandscapeLayerSample" && n["props"]["ParameterName"] == "Grass"), "{g}");
+        assert!(nodes.iter().any(|n| n["class"] == "TextureCoordinate" && n["props"]["CoordinateIndex"] == "1"), "{g}");
     }
 
     #[test]

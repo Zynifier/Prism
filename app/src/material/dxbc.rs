@@ -82,6 +82,8 @@ pub struct Wiring {
     pub vertex_factory: String,
     /// The material's NumCustomizedUVs: interpolated UVs below it are customized UVs.
     pub customized_uvs: i32,
+    /// The shader draws a landscape.
+    pub landscape: bool,
 }
 
 impl Wiring {
@@ -103,14 +105,16 @@ impl Wiring {
 // ------------------------------------------------------------------ entry point
 
 /// Recovers the pin wiring from the base-pass pixel shaders of a legacy shader map: the first
-/// candidate that decodes wins.
-pub fn analyze_legacy(map: &ShaderMap, uses_gbuffer: bool) -> Result<Wiring, String> {
+/// candidate that decodes wins. With `landscape` only the landscape vertex factories' shaders
+/// count: their interpolants hold the layer and weightmap coordinates.
+pub fn analyze_legacy(map: &ShaderMap, uses_gbuffer: bool, landscape: bool) -> Result<Wiring, String> {
     let mut seen = HashSet::new();
     let mut candidates: Vec<&Shader> = map
         .shaders
         .iter()
         .filter(|s| s.material_buffer.is_some() && s.frequency == 3)
         .filter(|s| s.type_name.starts_with("TBasePassPS") && !s.type_name.to_ascii_lowercase().contains("mobile"))
+        .filter(|s| !landscape || s.vertex_factory.contains("Landscape"))
         .filter(|s| {
             let key = s.resource.as_ref().map_or_else(|| s.type_name.clone(), |r| hex(&r.output_hash));
             seen.insert(key)
@@ -141,6 +145,10 @@ pub fn analyze_legacy(map: &ShaderMap, uses_gbuffer: bool) -> Result<Wiring, Str
                 vfs.sort();
                 vfs.dedup();
                 wiring.vertex_factories = vfs;
+                wiring.landscape = landscape;
+                if landscape {
+                    return Ok(wiring);
+                }
                 if let Some(vs) = analyze_vertex(map, shader) {
                     attach_vertex(&mut wiring, vs);
                 }

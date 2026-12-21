@@ -26,17 +26,71 @@ pub fn decompile(bytes: &[u8], names: &[String], friendly_name: &str, customized
     maps.sort_by_key(|m| (m.shader_platform != 0) as u8);
     let mut failure = String::new();
     for map in &maps {
-        let desc = &map.debug_description;
-        let translucent = ["BLEND_Translucent", "BLEND_Additive", "BLEND_Modulate", "BLEND_AlphaComposite"].iter().any(|b| desc.contains(b));
-        match dxbc::analyze_legacy(map, !translucent) {
-            Ok(mut wiring) => {
-                wiring.customized_uvs = customized_uvs;
-                return Ok((graph::build(&map.set, wiring), map.shader_platform, desc.clone()));
-            }
+        match decompile_map(map, customized_uvs, false) {
+            Ok(graph) => return Ok((graph, map.shader_platform, map.debug_description.clone())),
             Err(e) => failure = e,
         }
     }
     Err(failure)
+}
+
+/// The paint layers a shader map was compiled with: its description names every layer the
+/// material asks for with its weightmap, -1 (as unsigned) for one this combination lacks.
+fn painted_layers(description: &str) -> Vec<String> {
+    let mut layers: Vec<String> = description
+        .split("StaticTerrainLayer'")
+        .skip(1)
+        .filter_map(|part| {
+            let (name, rest) = part.split_once('\'')?;
+            let digits: String = rest.strip_prefix("=Weightmap")?.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let index: u32 = digits.parse().ok()?;
+            (index != u32::MAX && name != "__LANDSCAPE_VISIBILITY__").then(|| name.to_string())
+        })
+        .collect();
+    layers.sort();
+    layers.dedup();
+    layers
+}
+
+/// The graph of a landscape material: a landscape compiles one shader map per combination of
+/// paint layers, into the map package its material instances live in, and the material's own
+/// shader map has no layers. The combination with the most layers holds the whole graph, since a
+/// layer a component lacks weighs 0. `maps` is `[{ source, bytes: [offset, length], names }]`.
+fn decompile_landscape(maps: &Value, blob: &[u8], friendly_name: &str, customized_uvs: i32, log: &mut Vec<String>) -> Option<(Value, i32, String)> {
+    let mut found: Vec<(Vec<String>, legacy::ShaderMap)> = Vec::new();
+    for m in maps.as_array().into_iter().flatten() {
+        let Some(bytes) = frame_range(m, blob, "bytes") else { continue };
+        for map in legacy::read_all(bytes, &names_of(&m["names"]), friendly_name, log) {
+            found.push((painted_layers(&map.debug_description), map));
+        }
+    }
+    found.retain(|(layers, _)| !layers.is_empty());
+    found.sort_by_key(|(layers, map)| (std::cmp::Reverse(layers.len()), (map.shader_platform != 0) as u8));
+    for (layers, map) in &found {
+        match decompile_map(map, customized_uvs, true) {
+            Ok(graph) => {
+                let mut missing: Vec<&str> = found.iter().flat_map(|(l, _)| l).filter(|l| !layers.contains(l)).map(String::as_str).collect();
+                missing.sort();
+                missing.dedup();
+                log.push(format!("landscape layers: {}", layers.join(", ")));
+                if !missing.is_empty() {
+                    log.push(format!("landscape layers only painted without the others, not in the graph: {}", missing.join(", ")));
+                }
+                return Some((graph, map.shader_platform, map.debug_description.clone()));
+            }
+            Err(e) => log.push(format!("landscape shader map ({}): {e}", layers.join(", "))),
+        }
+    }
+    None
+}
+
+/// One shader map's graph. `landscape` reads the landscape vertex factory's shaders.
+fn decompile_map(map: &legacy::ShaderMap, customized_uvs: i32, landscape: bool) -> Result<Value, String> {
+    let desc = &map.debug_description;
+    let translucent = ["BLEND_Translucent", "BLEND_Additive", "BLEND_Modulate", "BLEND_AlphaComposite"].iter().any(|b| desc.contains(b));
+    let mut wiring = dxbc::analyze_legacy(map, !translucent, landscape)?;
+    wiring.customized_uvs = customized_uvs;
+    Ok(graph::build(&map.set, wiring))
 }
 
 fn names_of(v: &Value) -> Vec<String> {
@@ -67,9 +121,16 @@ pub fn answer(src: &Value, blob: &[u8]) -> Value {
     let mut out = Map::new();
     let bytes = frame_range(src, blob, "bytes").unwrap_or_default();
     let customized_uvs = src["numCustomizedUVs"].as_i64().unwrap_or(0) as i32;
-    match decompile(bytes, &names_of(&src["names"]), name, customized_uvs, &mut log) {
+    let landscape = src.get("landscapes").and_then(|maps| decompile_landscape(maps, blob, name, customized_uvs, &mut log));
+    let is_landscape = landscape.is_some();
+    let decompiled = match landscape {
+        Some(found) => Ok(found),
+        None => decompile(bytes, &names_of(&src["names"]), name, customized_uvs, &mut log),
+    };
+    match decompiled {
         Ok((own, platform, description)) => {
             let graph = match src.get("switches") {
+                Some(_) if is_landscape => own, // compiled with the landscape instance's switch values
                 Some(sw) if sw.get("defaults").and_then(Value::as_object).is_some_and(|d| !d.is_empty()) => {
                     with_switches(sw, blob, name, customized_uvs, own, &mut log)
                 }
@@ -131,4 +192,15 @@ fn with_switches(sw: &Value, blob: &[u8], name: &str, customized_uvs: i32, own: 
         started.elapsed().as_millis() - decompiled
     ));
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_painted_layers() {
+        let d = "Compiling M: Platform=PCD3D_SM5, StaticTerrainLayer'Grass'=Weightmap0, StaticTerrainLayer'Road'=Weightmap1, \
+                 StaticTerrainLayer'Mud'=Weightmap4294967295, StaticTerrainLayer'__LANDSCAPE_VISIBILITY__'=Weightmap4294967295";
+        assert_eq!(super::painted_layers(d), ["Grass", "Road"]);
+        assert!(super::painted_layers("Compiling M: Platform=PCD3D_SM5").is_empty());
+    }
 }
