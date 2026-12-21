@@ -183,6 +183,7 @@ pub fn build(set: &ExpressionSet, wiring: Wiring) -> Value {
         users: HashMap::new(),
         uniforms: HashMap::new(),
         keys: HashMap::new(),
+        customized: Vec::new(),
     };
     b.run()
 }
@@ -202,6 +203,17 @@ struct GraphBuilder<'a> {
     users: HashMap<NodeId, Vec<NodeId>>,
     uniforms: HashMap<*const Expr, Val>,
     keys: HashMap<NodeId, String>,
+    /// Customized UV pins the vertex shader computes, by UV index.
+    customized: Vec<(i32, Val)>,
+}
+
+/// Where the vertex shader got one interpolated texture coordinate component.
+#[derive(Clone, Copy)]
+enum VertexUv {
+    /// Copied from a mesh UV channel's lane.
+    Mesh(i32, i32),
+    /// Computed: a vertex shader node and its component.
+    Computed(NodeId, i32),
 }
 
 impl GraphBuilder<'_> {
@@ -237,6 +249,11 @@ impl GraphBuilder<'_> {
             }
             v = self.materialize(v);
             pins.insert(prop.to_string(), v.link());
+            self.set_depth(v.node, 1);
+        }
+        for (index, v) in std::mem::take(&mut self.customized) {
+            let v = self.materialize(v);
+            pins.insert(format!("CustomizedUV{index}"), v.link());
             self.set_depth(v.node, 1);
         }
         self.compact(&mut pins);
@@ -761,30 +778,178 @@ impl GraphBuilder<'_> {
         self.shared_with(&format!("uv{channel}"), |b| b.node("TextureCoordinate", Some(json!({ "CoordinateIndex": channel.to_string() })), 2, Outputs::Plain))
     }
 
+    /// Packed UV interpolants as the mesh UVs they usually are: xy of TEXCOORDk is channel 2k,
+    /// zw channel 2k + 1.
+    fn packed_uvs(&mut self, slot: i32, comps: &[i32]) -> Val {
+        // Packed UVs: xy is channel 2k, zw channel 2k + 1.
+        if comps.iter().all(|&c| c < 2) {
+            let uv = self.uv(slot * 2);
+            return self.select(uv, comps);
+        }
+        if comps.iter().all(|&c| c >= 2) {
+            let uv = self.uv(slot * 2 + 1);
+            return self.select(uv, &comps.iter().map(|c| c - 2).collect::<Vec<_>>());
+        }
+        let parts: Vec<Val> = comps
+            .iter()
+            .map(|&c| {
+                let uv = self.uv(slot * 2 + c / 2);
+                self.select(uv, &[c % 2])
+            })
+            .collect();
+        self.append(parts)
+    }
+
+    /// The interpolated UVs as the vertex shader wrote them, when that is not simply the mesh
+    /// UV channel the slot is named after: another channel, a customized UV or a vertex
+    /// interpolator. None when the plain mapping holds.
+    fn interpolated_uvs(&mut self, slot: i32, comps: &[i32]) -> Option<Val> {
+        let sources: Vec<Option<VertexUv>> = comps.iter().map(|&c| self.vertex_uv(slot, c)).collect();
+        let plain = sources.iter().zip(comps).all(|(s, &c)| match s {
+            None => true,
+            Some(VertexUv::Mesh(channel, lane)) => *channel == slot * 2 + c / 2 && *lane == c % 2,
+            Some(VertexUv::Computed(..)) => false,
+        });
+        if plain {
+            return None;
+        }
+        let parts: Vec<Val> = comps
+            .iter()
+            .zip(sources)
+            .map(|(&c, source)| match source {
+                Some(VertexUv::Mesh(channel, lane)) => {
+                    let uv = self.uv(channel);
+                    self.select(uv, &[lane])
+                }
+                Some(VertexUv::Computed(..)) => {
+                    let pair = self.interpolator(slot, c / 2);
+                    self.select(pair, &[c % 2])
+                }
+                None => {
+                    let uv = self.uv(slot * 2 + c / 2);
+                    self.select(uv, &[c % 2])
+                }
+            })
+            .collect();
+        Some(if parts.len() == 1 { parts.into_iter().next().unwrap() } else { self.append(parts) })
+    }
+
+    /// One computed UV pair (half `half` of TEXCOORD`slot`): a customized UV when its index is
+    /// one of the material's customized UVs (the pixel shader then reads that UV channel), a
+    /// vertex interpolator otherwise.
+    fn interpolator(&mut self, slot: i32, half: i32) -> Val {
+        let index = slot * 2 + half;
+        let key = format!("interp{index}");
+        if let Some(&id) = self.shared.get(&key) {
+            return Val::new(id, 0, "", self.widths[&id]);
+        }
+        let lanes: Vec<Val> = (0..2)
+            .map(|l| match self.vertex_uv(slot, half * 2 + l) {
+                Some(VertexUv::Mesh(channel, lane)) => {
+                    let uv = self.uv(channel);
+                    self.select(uv, &[lane])
+                }
+                Some(VertexUv::Computed(node, comp)) => {
+                    let arg = Arg { node, swizzle: (b"xyzw"[comp.clamp(0, 3) as usize] as char).to_string(), ..Default::default() };
+                    self.arg(&arg, &[0])
+                }
+                None => self.constant(&[0.0]),
+            })
+            .collect();
+        let pair = self.append(lanes);
+        if index < self.w.customized_uvs {
+            if !self.customized.iter().any(|(i, _)| *i == index) {
+                self.customized.push((index, pair));
+            }
+            return self.uv(index);
+        }
+        let v = self.op("VertexInterpolator", &[("Input", pair)]);
+        let v = Val::new(v.node, v.output, &v.mask, 2);
+        if v.output == 0 && v.mask.is_empty() {
+            self.shared.insert(key, v.node);
+            self.widths.insert(v.node, 2);
+        }
+        v
+    }
+
+    /// Where the vertex shader got component `comp` of TEXCOORD`slot`: a mesh UV lane copied
+    /// through any moves, or the node that computed it.
+    fn vertex_uv(&self, slot: i32, comp: i32) -> Option<VertexUv> {
+        let &(start, start_comp) = self.w.vertex_outputs.get(&(format!("TEXCOORD{slot}"), comp))?;
+        let (mut node, mut c) = (start, start_comp);
+        for _ in 0..32 {
+            let n = self.n(node);
+            if n.op == "input" {
+                let semantic = n.detail.split(' ').next().unwrap_or("");
+                if let Some((channel, lane)) = self.mesh_uv(semantic, c) {
+                    return Some(VertexUv::Mesh(channel, lane));
+                }
+                break;
+            }
+            if n.op != "mov" || n.saturate || n.args.len() != 1 || n.args[0].negate || n.args[0].absolute {
+                break;
+            }
+            let lanes = n.lanes.clone().unwrap_or_else(|| vec![0, 1, 2, 3]);
+            let Some(i) = lanes.iter().position(|&l| l == c) else { break };
+            let a = &n.args[0];
+            if !a.swizzle.is_empty() {
+                let Some(letter) = a.swizzle.chars().nth(i) else { break };
+                c = lane(letter);
+            }
+            node = a.node;
+        }
+        Some(VertexUv::Computed(start, start_comp))
+    }
+
+    /// The mesh UV channel and lane a vertex shader input component holds, by vertex factory.
+    fn mesh_uv(&self, semantic: &str, comp: i32) -> Option<(i32, i32)> {
+        let k: i32 = semantic.strip_prefix("ATTRIBUTE")?.parse().ok()?;
+        if self.w.vertex_factory == "FLocalVertexFactory" {
+            // float4 PackedTexCoords4[] : ATTRIBUTE4..: xy channel 2k, zw channel 2k + 1
+            (4..=7).contains(&k).then(|| ((k - 4) * 2 + comp / 2, comp % 2))
+        } else {
+            // float2 TexCoords[] : ATTRIBUTE5..
+            ((5..=12).contains(&k) && comp < 2).then(|| (k - 5, comp))
+        }
+    }
+
+    /// A vertex shader input read by an expression the vertex shader computed.
+    fn vertex_input(&mut self, semantic: &str, comps: &[i32]) -> Option<Val> {
+        if !semantic.starts_with("ATTRIBUTE") {
+            return None;
+        }
+        let color = if self.w.vertex_factory == "FLocalVertexFactory" { "ATTRIBUTE3" } else { "ATTRIBUTE13" };
+        if semantic == color {
+            let c = self.shared_with("vertexcolor", |b| b.node("VertexColor", None, 4, Outputs::Rgba5));
+            return Some(self.rgba_select(c, comps));
+        }
+        let parts: Option<Vec<Val>> = comps
+            .iter()
+            .map(|&c| {
+                let (channel, lane) = self.mesh_uv(semantic, c)?;
+                let uv = self.uv(channel);
+                Some(self.select(uv, &[lane]))
+            })
+            .collect();
+        let parts = parts?;
+        Some(if parts.len() == 1 { parts.into_iter().next().unwrap() } else { self.append(parts) })
+    }
+
     fn input_value(&mut self, id: NodeId, comps: &[i32]) -> Val {
         let detail = self.n(id).detail.clone();
         let semantic = detail.split(' ').next().unwrap_or("").to_string();
+        if let Some(v) = self.vertex_input(&semantic, comps) {
+            return v;
+        }
         if let Some(slot) = semantic.strip_prefix("TEXCOORD").and_then(|s| s.parse::<i32>().ok()) {
             match slot {
-                ..=3 => {
-                    // Packed UVs: xy is channel 2k, zw channel 2k + 1.
-                    if comps.iter().all(|&c| c < 2) {
-                        let uv = self.uv(slot * 2);
-                        return self.select(uv, comps);
+                ..=3 if !self.w.vertex_outputs.is_empty() => {
+                    if let Some(v) = self.interpolated_uvs(slot, comps) {
+                        return v;
                     }
-                    if comps.iter().all(|&c| c >= 2) {
-                        let uv = self.uv(slot * 2 + 1);
-                        return self.select(uv, &comps.iter().map(|c| c - 2).collect::<Vec<_>>());
-                    }
-                    let parts: Vec<Val> = comps
-                        .iter()
-                        .map(|&c| {
-                            let uv = self.uv(slot * 2 + c / 2);
-                            self.select(uv, &[c % 2])
-                        })
-                        .collect();
-                    return self.append(parts);
+                    return self.packed_uvs(slot, comps);
                 }
+                ..=3 => return self.packed_uvs(slot, comps),
                 8 | 9 => {
                     // PixelPosition (world position, clip w); 9 excludes WPO
                     let props = (slot == 9).then(|| json!({ "WorldPositionShaderOffset": "WPT_ExcludeAllShaderOffsets" }));

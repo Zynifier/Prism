@@ -935,6 +935,8 @@ public static unsafe partial class Bridge
             throw new InvalidDataException($"{file.Path} is not a readable package.");
         frame.Header["bytes"] = new JArray(frame.Write(own.Bytes), own.Bytes.Length);
         frame.Header["names"] = new JArray(own.Names.Select(n => (JToken)n));
+        // Interpolated UVs below this count are customized UVs the vertex shader computes.
+        frame.Header["numCustomizedUVs"] = material.GetOrDefault("NumCustomizedUVs", 0);
         frame.Header["textures"] = new JArray(MaterialDecompiler.MaterialTextures.Referenced(material).Select(t => (JToken)t));
         if (req.Value<bool?>("switches") ?? true)
         {

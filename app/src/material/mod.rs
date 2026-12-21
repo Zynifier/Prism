@@ -18,7 +18,7 @@ use crate::game::{frame_range, header_frame, parse_frame};
 /// The graph of a package's inline shader maps for a material named `friendly_name` (instances
 /// carry their root's name), with the platform and description of the map it came from. SM5
 /// first, as it carries the full material.
-pub fn decompile(bytes: &[u8], names: &[String], friendly_name: &str, log: &mut Vec<String>) -> Result<(Value, i32, String), String> {
+pub fn decompile(bytes: &[u8], names: &[String], friendly_name: &str, customized_uvs: i32, log: &mut Vec<String>) -> Result<(Value, i32, String), String> {
     let mut maps = legacy::read_all(bytes, names, friendly_name, log);
     if maps.is_empty() {
         return Err("no shader map could be read".into());
@@ -29,7 +29,10 @@ pub fn decompile(bytes: &[u8], names: &[String], friendly_name: &str, log: &mut 
         let desc = &map.debug_description;
         let translucent = ["BLEND_Translucent", "BLEND_Additive", "BLEND_Modulate", "BLEND_AlphaComposite"].iter().any(|b| desc.contains(b));
         match dxbc::analyze_legacy(map, !translucent) {
-            Ok(wiring) => return Ok((graph::build(&map.set, wiring), map.shader_platform, desc.clone())),
+            Ok(mut wiring) => {
+                wiring.customized_uvs = customized_uvs;
+                return Ok((graph::build(&map.set, wiring), map.shader_platform, desc.clone()));
+            }
             Err(e) => failure = e,
         }
     }
@@ -63,11 +66,12 @@ pub fn answer(src: &Value, blob: &[u8]) -> Value {
     let name = src["name"].as_str().unwrap_or_default();
     let mut out = Map::new();
     let bytes = frame_range(src, blob, "bytes").unwrap_or_default();
-    match decompile(bytes, &names_of(&src["names"]), name, &mut log) {
+    let customized_uvs = src["numCustomizedUVs"].as_i64().unwrap_or(0) as i32;
+    match decompile(bytes, &names_of(&src["names"]), name, customized_uvs, &mut log) {
         Ok((own, platform, description)) => {
             let graph = match src.get("switches") {
                 Some(sw) if sw.get("defaults").and_then(Value::as_object).is_some_and(|d| !d.is_empty()) => {
-                    with_switches(sw, blob, name, own, &mut log)
+                    with_switches(sw, blob, name, customized_uvs, own, &mut log)
                 }
                 _ => own,
             };
@@ -90,7 +94,7 @@ pub fn answer(src: &Value, blob: &[u8]) -> Value {
 /// `sw` is `{ defaults: {name: bool}, defaultInstances, groups: [{ switches, instances,
 /// candidates: [{ source, bytes: [offset, length], names }] }] }`, the groups being the switch
 /// value sets other than the defaults that some instance uses.
-fn with_switches(sw: &Value, blob: &[u8], name: &str, own: Value, log: &mut Vec<String>) -> Value {
+fn with_switches(sw: &Value, blob: &[u8], name: &str, customized_uvs: i32, own: Value, log: &mut Vec<String>) -> Value {
     let started = std::time::Instant::now();
     let defaults: merger::Switches = sw["defaults"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false))).collect()).unwrap_or_default();
     let mut perms = vec![merger::Permutation {
@@ -104,7 +108,7 @@ fn with_switches(sw: &Value, blob: &[u8], name: &str, own: Value, log: &mut Vec<
         let switches: merger::Switches = group["switches"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false))).collect()).unwrap_or_default();
         for c in group["candidates"].as_array().into_iter().flatten() {
             let Some(bytes) = frame_range(c, blob, "bytes") else { continue };
-            if let Ok((graph, _, _)) = decompile(bytes, &names_of(&c["names"]), name, log) {
+            if let Ok((graph, _, _)) = decompile(bytes, &names_of(&c["names"]), name, customized_uvs, log) {
                 perms.push(merger::Permutation {
                     switches,
                     graph,
