@@ -2164,6 +2164,7 @@ dependencies = [
  "discord-rich-presence",
  "eframe",
  "egui",
+ "flate2",
  "libloading 0.9.1",
  "memmap2",
  "oozextract",

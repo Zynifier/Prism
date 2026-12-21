@@ -7,6 +7,7 @@ edition = "2024"
 brotli-decompressor = "6.4.2"
 dirs = "7.0.0"
 discord-rich-presence = "1.1.0"
+flate2 = "1.1.11"
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.38.0"
 libloading = "0.9.1"
