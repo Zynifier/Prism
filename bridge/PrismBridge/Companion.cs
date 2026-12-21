@@ -63,15 +63,69 @@ internal sealed class PrismProvider : DefaultFileProvider, IFileProvider
         return new Scope(() => _requestCache = previous);
     }
 
-    /// Drops the packages kept so far. A mesh read again with another layout must be parsed
-    /// afresh, not handed back as the package that already failed to read.
-    public static void ForgetRequestPackages() => _requestCache?.Clear();
+    /// Packages kept between requests, most recently used last. An import asks for the same
+    /// package several times (its exports, then each export's decoded payload, and the resolver
+    /// its references), and dependency loads reach the same engine and parent packages over and
+    /// over; parsing each once is most of the time an import spends in the bridge. Only packages
+    /// read with the game's own mappings are kept. Bounded by count, since a package grows as its
+    /// exports are read.
+    private readonly LinkedList<(string Path, IPackage Package)> _shared = new();
+    private readonly Dictionary<string, LinkedListNode<(string Path, IPackage Package)>> _sharedIndex = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _sharedLock = new();
+    public int SharedCapacity { get; set; } = 64;
+
+    private bool TryShared(string path, out IPackage package)
+    {
+        lock (_sharedLock)
+        {
+            if (_sharedIndex.TryGetValue(path, out var node))
+            {
+                _shared.Remove(node);
+                _shared.AddLast(node);
+                package = node.Value.Package;
+                return true;
+            }
+        }
+        package = null!;
+        return false;
+    }
+
+    private void KeepShared(string path, IPackage package)
+    {
+        if (SharedCapacity <= 0) return;
+        lock (_sharedLock)
+        {
+            if (_sharedIndex.ContainsKey(path)) return;
+            _sharedIndex[path] = _shared.AddLast((path, package));
+            while (_shared.Count > SharedCapacity)
+            {
+                _sharedIndex.Remove(_shared.First!.Value.Path);
+                _shared.RemoveFirst();
+            }
+        }
+    }
+
+    /// Forgets every kept package (after the game's read settings change).
+    public void ClearShared()
+    {
+        lock (_sharedLock)
+        {
+            _shared.Clear();
+            _sharedIndex.Clear();
+        }
+    }
 
     public override IPackage LoadPackage(GameFile file)
     {
-        var cache = _override is null ? _requestCache : null;
+        var gameMappings = _override is null;
+        var cache = gameMappings ? _requestCache : null;
         if (cache is not null && cache.TryGetValue(file.Path, out var known))
             return known ?? throw new InvalidOperationException($"{file.Path} could not be loaded.");
+        if (gameMappings && TryShared(file.Path, out var shared))
+        {
+            if (cache is not null) cache[file.Path] = shared;
+            return shared;
+        }
 
         var loading = _loading ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!loading.Add(file.Path))
@@ -80,6 +134,7 @@ internal sealed class PrismProvider : DefaultFileProvider, IFileProvider
         {
             var package = base.LoadPackage(file);
             if (cache is not null) cache[file.Path] = package;
+            if (gameMappings) KeepShared(file.Path, package);
             return package;
         }
         catch when (cache is not null)
