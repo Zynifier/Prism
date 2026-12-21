@@ -76,41 +76,55 @@ public static class MaterialPermutations
         var (referencers, classes) = Registry(provider, log);
         if (referencers is null) return groups.Values.ToList();
 
+        // Breadth first from the root, one level of referencers at a time. Each level's instance
+        // packages load in parallel; they are then taken in registry order, so the groups and
+        // their instance lists come out the same on every run.
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { rootName };
-        var queue = new Queue<string>();
-        queue.Enqueue(rootName);
-        while (queue.Count > 0)
+        var level = new List<string> { rootName };
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        while (level.Count > 0)
         {
-            var parent = queue.Dequeue();
-            if (!referencers.TryGetValue(parent, out var refs)) continue;
-            foreach (var r in refs)
+            var candidates = new List<string>();
+            foreach (var parent in level)
             {
-                if (!seen.Add(r) || !classes!.TryGetValue(r, out var cls) || !cls.StartsWith("MaterialInstance", StringComparison.Ordinal)) continue;
-                UMaterialInstance? mi = null;
-                try { mi = provider.LoadPackage(r).GetExports().OfType<UMaterialInstance>().FirstOrDefault(); }
-                catch (Exception e) { log.Add($"{r}: {e.Message}"); }
-                if (mi is null) continue;
-
-                // The chain from this instance up to the root; one that ends elsewhere is not ours.
-                var chain = new List<UMaterialInstance>();
-                UObject? at = mi;
-                for (var guard = 0; at is UMaterialInstance step && guard < 32; guard++)
+                if (!referencers.TryGetValue(parent, out var refs)) continue;
+                foreach (var r in refs)
+                    if (seen.Add(r) && classes!.TryGetValue(r, out var cls) && cls.StartsWith("MaterialInstance", StringComparison.Ordinal))
+                        candidates.Add(r);
+            }
+            var loaded = new (UMaterialInstance Mi, List<UMaterialInstance> Chain)?[candidates.Count];
+            Parallel.For(0, candidates.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, i =>
+            {
+                try
                 {
-                    chain.Add(step);
-                    at = step.Parent?.Load();
-                }
-                if (at is null || !string.Equals(at.GetPathName(), root.GetPathName(), StringComparison.OrdinalIgnoreCase)) continue;
-                queue.Enqueue(r); // instances of this instance
-
-                var values = new Dictionary<string, bool>(defaults, StringComparer.OrdinalIgnoreCase);
-                for (var i = chain.Count - 1; i >= 0; i--)
-                {
-                    if (chain[i].StaticParameters?.StaticSwitchParameters is not { } switches) continue;
-                    foreach (var s in switches)
+                    if (provider.LoadPackage(candidates[i]).GetExports().OfType<UMaterialInstance>().FirstOrDefault() is not { } mi) return;
+                    // The chain from this instance up to the root; one that ends elsewhere is not ours.
+                    var chain = new List<UMaterialInstance>();
+                    UObject? at = mi;
+                    for (var guard = 0; at is UMaterialInstance step && guard < 32; guard++)
                     {
-                        var name = s.ParameterInfo?.Name.Text ?? s.Name;
+                        chain.Add(step);
+                        at = step.Parent?.Load();
+                    }
+                    if (at is null || !string.Equals(at.GetPathName(), root.GetPathName(), StringComparison.OrdinalIgnoreCase)) return;
+                    loaded[i] = (mi, chain);
+                }
+                catch (Exception e) { errors.Enqueue($"{candidates[i]}: {e.Message}"); }
+            });
+            level = [];
+            for (var i = 0; i < candidates.Count; i++)
+            {
+                if (loaded[i] is not var (mi, chain)) continue;
+                level.Add(candidates[i]); // instances of this instance come next
+                var values = new Dictionary<string, bool>(defaults, StringComparer.OrdinalIgnoreCase);
+                for (var c = chain.Count - 1; c >= 0; c--)
+                {
+                    if (chain[c].StaticParameters?.StaticSwitchParameters is not { } switches) continue;
+                    foreach (var sw in switches)
+                    {
+                        var name = sw.ParameterInfo?.Name.Text ?? sw.Name;
                         // Instances keep overrides of switches their parent no longer has; the engine ignores those.
-                        if (s.bOverride && !string.IsNullOrEmpty(name) && defaults.ContainsKey(name)) values[name] = s.Value;
+                        if (sw.bOverride && !string.IsNullOrEmpty(name) && defaults.ContainsKey(name)) values[name] = sw.Value;
                     }
                 }
                 var key = Key(values);
@@ -118,6 +132,7 @@ public static class MaterialPermutations
                 group.Item2.Add(mi);
             }
         }
+        log.AddRange(errors.Take(10));
         return groups.Values.ToList();
     }
 
